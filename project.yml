@@ -1,0 +1,98 @@
+name: IdaratAlMalafat
+options:
+  bundleIdPrefix: com.personal
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: ar
+  knownRegions:
+    - ar
+    - en
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  IdaratAlMalafat:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: IdaratAlMalafat
+        excludes:
+          - "**/*.md"
+          - "Resources/Info.plist"
+    info:
+      path: IdaratAlMalafat/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: "إدارة الملفات"
+        CFBundleName: "IdaratAlMalafat"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleDevelopmentRegion: ar
+        CFBundleLocalizations:
+          - ar
+          - en
+        LSRequiresIPhoneOS: true
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen:
+          UIColorName: ""
+          UIImageName: ""
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes:
+          - audio
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.personal.idaratalmalafat.refresh
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryUsageDescription: "يحتاج التطبيق إلى صلاحية الوصول لألبوم الصور لحفظ وتصدير مقاطع الفيديو والصور مباشرة في جهازك."
+        NSPhotoLibraryAddUsageDescription: "يحتاج التطبيق إلى صلاحية الإضافة لألبوم الصور لحفظ مقاطع الفيديو المحمّلة في جهازك."
+        NSFaceIDUsageDescription: "يُستخدم Face ID لقفل التطبيق وحماية المجلدات الخاصة بك."
+        NSLocalNetworkUsageDescription: "يُستخدم للاتصال بمحرك الاستخراج الشخصي (FastAPI + yt-dlp) على الشبكة المحلية في الوضع الهجين."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.personal.idaratalmalafat
+        PRODUCT_NAME: IdaratAlMalafat
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+        DEVELOPMENT_TEAM: ""
+        ENABLE_PREVIEWS: NO
+
+  IdaratAlMalafatTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: IdaratAlMalafatTests
+    dependencies:
+      - target: IdaratAlMalafat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.personal.idaratalmalafat.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO

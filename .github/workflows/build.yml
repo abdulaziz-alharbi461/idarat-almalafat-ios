@@ -1,0 +1,126 @@
+name: Build Unsigned iOS IPA (SideStore)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backend-tests:
+    name: Backend Extractor Tests (FastAPI + yt-dlp)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install Backend Dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Run Backend Pytest Suite
+        working-directory: backend
+        run: pytest -v test_main.py
+
+  build-ios-ipa:
+    name: Build Unsigned .ipa on macOS
+    runs-on: macos-latest
+    needs: backend-tests
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Verify AppIcon Assets
+        run: |
+          test -f icon.png
+          test -f IdaratAlMalafat/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          echo "Xcode version:"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode Project via XcodeGen
+        run: |
+          xcodegen generate
+          ls -la IdaratAlMalafat.xcodeproj
+
+      - name: Compile Unit Test Bundle Check (Simulator SDK)
+        run: |
+          xcodebuild build-for-testing \
+            -project IdaratAlMalafat.xcodeproj \
+            -scheme IdaratAlMalafat \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned iOS Release App (Device ARM64)
+        run: |
+          xcodebuild clean build \
+            -project IdaratAlMalafat.xcodeproj \
+            -scheme IdaratAlMalafat \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Unsigned .ipa for SideStore
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/IdaratAlMalafat.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built .app bundle not found at $APP_PATH"
+            exit 1
+          fi
+          rm -rf build/ipa_root
+          mkdir -p build/ipa_root/Payload
+          cp -R "$APP_PATH" build/ipa_root/Payload/IdaratAlMalafat.app
+          cd build/ipa_root
+          zip -qry ../../IdaratAlMalafat-Unsigned.ipa Payload
+          cd ../..
+          ls -lh IdaratAlMalafat-Unsigned.ipa
+
+      - name: Upload Unsigned .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IdaratAlMalafat-Unsigned-IPA
+          path: IdaratAlMalafat-Unsigned.ipa
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish Latest SideStore Release (.ipa)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: "إدارة الملفات v1.0.${{ github.run_number }} (SideStore Unsigned IPA)"
+          body: |
+            ### تطبيق إدارة الملفات (iOS 17+ — هوية أرلكينو القرمزية)
+            - ملف `IdaratAlMalafat-Unsigned.ipa` جاهز للتثبيت مباشرة عبر **SideStore** أو **AltStore**.
+            - واجهة عربية كاملة (RTL) بتصميم داكن مستوحى من قلادة أرلكينو (*Crimson Moon*).
+            - يدعم الوضع الهجين (`FastAPI + yt-dlp`) والوضع المباشر داخل iOS.
+          files: IdaratAlMalafat-Unsigned.ipa
+          make_latest: true
