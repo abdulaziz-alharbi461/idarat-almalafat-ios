@@ -21,17 +21,28 @@ final class IdaratAlMalafatTests: XCTestCase {
         XCTAssertTrue(clean.contains("مقطع"))
     }
 
-    func testExtractorPlatformClassification() async {
-        let tiktokPage = URL(string: "https://www.tiktok.com/@genshin/video/123456")!
+    func testExtractorPlatformClassificationAndShareTextParsing() async {
+        let tiktokShort = URL(string: "https://vt.tiktok.com/ZSscdUnd2/")!
         let directMP4 = URL(string: "https://cdn.example.com/videos/sample.mp4")!
 
-        let socialDetected = await ExtractorClient.shared.isLikelySocialPlatformPage(tiktokPage)
+        let socialDetected = await ExtractorClient.shared.isLikelySocialPlatformPage(tiktokShort)
         let directSocial = await ExtractorClient.shared.isLikelySocialPlatformPage(directMP4)
         let isDirectAsset = await ExtractorClient.shared.isLikelyDirectAssetURL(directMP4)
 
         XCTAssertEqual(socialDetected, "TikTok")
         XCTAssertNil(directSocial)
         XCTAssertTrue(isDirectAsset)
+
+        let extracted = ExtractorClient.shared.extractFirstHTTPURL(from: "شاهد المقطع الرهيب https://vt.tiktok.com/ZSscdUnd2/ الآن")
+        XCTAssertEqual(extracted?.absoluteString, "https://vt.tiktok.com/ZSscdUnd2/")
+    }
+
+    @MainActor
+    func testDefaultBackendPort8090AndCandidateEndpoints() {
+        XCTAssertEqual(AppSettings.defaultBackendURL, "http://192.168.8.30:8090")
+        let candidates = AppSettings.shared.candidateBackendURLs
+        XCTAssertTrue(candidates.contains("http://192.168.8.30:8090"))
+        XCTAssertTrue(candidates.contains("http://172.20.10.11:8090"))
     }
 
     @MainActor

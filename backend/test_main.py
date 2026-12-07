@@ -31,6 +31,7 @@ def test_sanitize_filename():
 
 def test_detect_platform():
     assert detect_platform("https://www.tiktok.com/@user/video/123") == "TikTok"
+    assert detect_platform("https://vt.tiktok.com/ZSscdUnd2/") == "TikTok"
     assert detect_platform("https://www.instagram.com/reel/abc/") == "Instagram"
     assert detect_platform("https://x.com/user/status/123") == "X (Twitter)"
     assert detect_platform("https://youtu.be/dQw4w9WgXcQ") == "YouTube"
@@ -88,3 +89,8 @@ def test_watermark_filtering_prefers_clean_ios_mp4():
 def test_extract_rejects_invalid_scheme():
     resp = client.post("/api/extract", json={"url": "ftp://invalid.example.com/file.mp4"})
     assert resp.status_code == 400
+
+
+def test_proxy_stream_404_on_unknown_token():
+    resp = client.get("/api/proxy-stream/nonexistent_token")
+    assert resp.status_code == 404

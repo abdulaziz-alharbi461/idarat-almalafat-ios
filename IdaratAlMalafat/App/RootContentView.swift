@@ -8,7 +8,9 @@ enum AppTab: String, Hashable {
 }
 
 struct RootContentView: View {
+    @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var security: SecurityManager
+    @EnvironmentObject private var downloadManager: DownloadManager
     @EnvironmentObject private var playerManager: MediaPlayerManager
     @Environment(\.scenePhase) private var scenePhase
 
@@ -68,9 +70,30 @@ struct RootContentView: View {
                     .zIndex(50)
             }
         }
+        .onAppear {
+            downloadManager.checkPendingAutomationDownload(settings: settings)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 security.lockAppIfNeeded()
+            } else if newPhase == .active {
+                downloadManager.checkPendingAutomationDownload(settings: settings)
+            }
+        }
+        .onOpenURL { incomingURL in
+            guard incomingURL.scheme?.lowercased() == "idaratalmalafat" else { return }
+            if let comps = URLComponents(url: incomingURL, resolvingAgainstBaseURL: false),
+               let target = comps.queryItems?.first(where: { $0.name == "url" })?.value,
+               !target.isEmpty {
+                selectedTab = .downloader
+                Task {
+                    await downloadManager.startSmartDownload(
+                        rawURL: target,
+                        mediaType: .videoMP4,
+                        quality: settings.preferredQuality,
+                        settings: settings
+                    )
+                }
             }
         }
     }

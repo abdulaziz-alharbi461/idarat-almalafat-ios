@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import OSLog
 import UIKit
 
 @MainActor
@@ -11,17 +12,25 @@ final class DownloadManager: NSObject, ObservableObject {
 
     var backgroundCompletionHandler: (() -> Void)?
 
+    private let logger = Logger(subsystem: "com.personal.idaratalmalafat", category: "Downloader")
     private var activeTasks: [UUID: URLSessionDownloadTask] = [:]
+    private var bgTaskIdentifiers: [UUID: UIBackgroundTaskIdentifier] = [:]
     private var resumeDataStore: [UUID: Data] = [:]
     private var speedSamples: [UUID: (timestamp: TimeInterval, bytes: Int64)] = [:]
     private let persistenceURL: URL
 
-    private lazy var backgroundSession: URLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier: "com.personal.idaratalmalafat.bgdownloads.v1")
-        config.isDiscretionary = false
-        config.sessionSendsLaunchEvents = true
+    /// Fast, responsive in-process URLSession that does NOT freeze indefinitely in nsurlsessiond
+    /// when a local host is unreachable (`waitsForConnectivity = false`) and preserves custom
+    /// `Cookie` headers verbatim (`httpShouldSetCookies = false`).
+    private lazy var downloadSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 900
         config.allowsCellularAccess = true
-        config.waitsForConnectivity = true
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
@@ -30,13 +39,34 @@ final class DownloadManager: NSObject, ObservableObject {
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         self.persistenceURL = appSupport.appendingPathComponent("downloads_history.json")
         super.init()
-        _ = backgroundSession
+        _ = downloadSession
         loadPersistedItems()
+    }
+
+    // MARK: - Automation & Shortcut Trigger
+
+    func checkPendingAutomationDownload(settings: AppSettings) {
+        let triggerFile = FileStorageManager.shared.rootDirectory.appendingPathComponent(".autostart_download.txt")
+        guard FileManager.default.fileExists(atPath: triggerFile.path),
+              let content = try? String(contentsOf: triggerFile, encoding: .utf8) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: triggerFile)
+        let target = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        logger.info("[IDARAT-DL] Autostart trigger detected for URL: \(target, privacy: .public)")
+        Task {
+            await startSmartDownload(
+                rawURL: target,
+                mediaType: .videoMP4,
+                quality: settings.preferredQuality,
+                settings: settings
+            )
+        }
     }
 
     // MARK: - Enqueue Download
 
-    @MainActor
     func startSmartDownload(
         rawURL: String,
         mediaType: RequestedMediaType,
@@ -50,6 +80,8 @@ final class DownloadManager: NSObject, ObservableObject {
             bannerMessage = "يرجى إدخال رابط أولاً أو لصقه من الحافظة."
             return
         }
+
+        logger.info("[IDARAT-DL] Starting smart download for: \(trimmed, privacy: .public)")
 
         let placeholder = DownloadItem(
             sourceURL: trimmed,
@@ -70,10 +102,23 @@ final class DownloadManager: NSObject, ObservableObject {
                 rawURL: trimmed,
                 mode: effectiveMode,
                 backendBaseURL: settings.normalizedBackendURL,
+                candidateBackends: settings.candidateBackendURLs,
                 mediaType: mediaType,
                 quality: quality,
                 customHeaders: customHeaders
             )
+
+            // If auto-discovery resolved via an alternate LAN/Hotspot IP (e.g. 172.20.10.11:8090), sync setting!
+            if let resolvedURLObj = URL(string: resolved.directURL),
+               let host = resolvedURLObj.host,
+               let port = resolvedURLObj.port,
+               (host == "192.168.8.30" || host == "172.20.10.11"),
+               let scheme = resolvedURLObj.scheme {
+                let discoveredBase = "\(scheme)://\(host):\(port)"
+                if settings.normalizedBackendURL != discoveredBase {
+                    settings.backendBaseURL = discoveredBase
+                }
+            }
 
             guard let index = items.firstIndex(where: { $0.id == placeholder.id }) else { return }
             items[index].resolvedURL = resolved.directURL
@@ -88,8 +133,10 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].status = .downloading
             persistItems()
 
+            logger.info("[IDARAT-DL] Resolved '\(resolved.title, privacy: .public)' -> \(resolved.directURL, privacy: .public) expectedBytes=\(resolved.expectedBytes)")
             launchDownloadTask(for: items[index])
         } catch {
+            logger.error("[IDARAT-DL] Resolve failed: \(error.localizedDescription, privacy: .public)")
             if let index = items.firstIndex(where: { $0.id == placeholder.id }) {
                 items[index].status = .failed
                 items[index].errorMessage = error.localizedDescription
@@ -99,7 +146,6 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    @MainActor
     private func launchDownloadTask(for item: DownloadItem, overrideURL: String? = nil) {
         let targetString = overrideURL ?? item.resolvedURL
         guard let url = URL(string: targetString) else {
@@ -107,26 +153,47 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
 
+        beginOSBackgroundKeepAlive(for: item.id)
+
         var request = URLRequest(url: url)
-        request.timeoutInterval = 120
+        request.timeoutInterval = 30
         if overrideURL == nil {
             for (header, value) in item.httpHeaders {
                 request.setValue(value, forHTTPHeaderField: header)
             }
         }
 
-        let task = backgroundSession.downloadTask(with: request)
+        let task = downloadSession.downloadTask(with: request)
         task.taskDescription = item.id.uuidString
         activeTasks[item.id] = task
         speedSamples[item.id] = (Date().timeIntervalSinceReferenceDate, 0)
+        logger.info("[IDARAT-DL] Launched URLSessionDownloadTask id=\(item.id.uuidString, privacy: .public) url=\(targetString, privacy: .public)")
         task.resume()
+    }
+
+    private func beginOSBackgroundKeepAlive(for id: UUID) {
+        endOSBackgroundKeepAlive(for: id)
+        let bgID = UIApplication.shared.beginBackgroundTask(withName: "IdaratDownload-\(id.uuidString)") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endOSBackgroundKeepAlive(for: id)
+            }
+        }
+        if bgID != .invalid {
+            bgTaskIdentifiers[id] = bgID
+        }
+    }
+
+    private func endOSBackgroundKeepAlive(for id: UUID) {
+        if let bgID = bgTaskIdentifiers.removeValue(forKey: id), bgID != .invalid {
+            UIApplication.shared.endBackgroundTask(bgID)
+        }
     }
 
     // MARK: - Pause / Resume / Retry / Delete
 
     func pauseDownload(id: UUID) {
-        guard let task = activeTasks[id] else { return }
-        activeTasks.removeValue(forKey: id)
+        guard let task = activeTasks.removeValue(forKey: id) else { return }
+        endOSBackgroundKeepAlive(for: id)
         task.cancel { [weak self] resumeData in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -149,7 +216,8 @@ final class DownloadManager: NSObject, ObservableObject {
         persistItems()
 
         if let resumeData = resumeDataStore.removeValue(forKey: id) {
-            let task = backgroundSession.downloadTask(withResumeData: resumeData)
+            beginOSBackgroundKeepAlive(for: id)
+            let task = downloadSession.downloadTask(withResumeData: resumeData)
             task.taskDescription = id.uuidString
             activeTasks[id] = task
             speedSamples[id] = (Date().timeIntervalSinceReferenceDate, items[idx].downloadedBytes)
@@ -178,6 +246,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if let task = activeTasks.removeValue(forKey: id) {
             task.cancel()
         }
+        endOSBackgroundKeepAlive(for: id)
         resumeDataStore.removeValue(forKey: id)
         items.removeAll { $0.id == id }
         persistItems()
@@ -189,6 +258,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func markFailed(id: UUID, message: String) {
+        endOSBackgroundKeepAlive(for: id)
+        logger.error("[IDARAT-DL] Download failed id=\(id.uuidString, privacy: .public): \(message, privacy: .public)")
         if let idx = items.firstIndex(where: { $0.id == id }) {
             items[idx].status = .failed
             items[idx].speedBytesPerSec = 0
@@ -237,14 +308,16 @@ extension DownloadManager: URLSessionDownloadDelegate {
         Task { @MainActor [weak self] in
             guard let self, let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
             self.items[idx].downloadedBytes = totalBytesWritten
-            if totalBytesExpectedToWrite > 0 {
-                self.items[idx].totalBytes = totalBytesExpectedToWrite
-                self.items[idx].progress = min(1.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+
+            let knownTotal = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : self.items[idx].totalBytes
+            if knownTotal > 0 {
+                self.items[idx].totalBytes = knownTotal
+                self.items[idx].progress = min(0.99, Double(totalBytesWritten) / Double(knownTotal))
             }
 
             if let sample = self.speedSamples[itemID] {
                 let elapsed = now - sample.timestamp
-                if elapsed >= 0.6 {
+                if elapsed >= 0.4 {
                     let deltaBytes = max(0, totalBytesWritten - sample.bytes)
                     self.items[idx].speedBytesPerSec = Double(deltaBytes) / elapsed
                     self.speedSamples[itemID] = (now, totalBytesWritten)
@@ -262,7 +335,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
     ) {
         guard let desc = downloadTask.taskDescription, let itemID = UUID(uuidString: desc) else { return }
 
-        let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
+        let httpResp = downloadTask.response as? HTTPURLResponse
+        let statusCode = httpResp?.statusCode ?? 200
+        let mimeType = (httpResp?.mimeType ?? "").lowercased()
+
         if statusCode >= 400 {
             Task { @MainActor [weak self] in
                 self?.handleHTTPErrorOrFallback(itemID: itemID, statusCode: statusCode)
@@ -270,7 +346,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
             return
         }
 
-        // Synchronously stage temporary file BEFORE URLSession cleans up `location`
+        // Synchronously stage temporary file BEFORE URLSession deletes `location`
         let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("idarat_staging", isDirectory: true)
         try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         let stagedURL = stagingDir.appendingPathComponent(UUID().uuidString + ".tmp")
@@ -293,6 +369,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
             await self?.finalizeStagedDownload(
                 itemID: itemID,
                 stagedURL: stagedURL,
+                mimeType: mimeType,
                 suggestedName: responseSuggestedName
             )
         }
@@ -315,45 +392,87 @@ extension DownloadManager: URLSessionDownloadDelegate {
             guard let self else { return }
             if let idx = self.items.firstIndex(where: { $0.id == itemID }),
                self.items[idx].status != .completed {
-                if !self.items[idx].didTryServerFallback,
-                   let fallback = self.items[idx].serverFallbackURL {
-                    self.items[idx].didTryServerFallback = true
-                    self.launchDownloadTask(for: self.items[idx], overrideURL: fallback)
-                } else {
-                    self.markFailed(id: itemID, message: error.localizedDescription)
-                }
+                await self.attemptFallbackOrFail(itemID: itemID, reason: error.localizedDescription)
             }
         }
     }
 
-    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        Task { @MainActor [weak self] in
-            self?.backgroundCompletionHandler?()
-            self?.backgroundCompletionHandler = nil
+    private func handleHTTPErrorOrFallback(itemID: UUID, statusCode: Int) {
+        Task {
+            await attemptFallbackOrFail(itemID: itemID, reason: "رفض المصدر التحميل المباشر (رمز HTTP \(statusCode)).")
         }
     }
 
-    @MainActor
-    private func handleHTTPErrorOrFallback(itemID: UUID, statusCode: Int) {
+    private func attemptFallbackOrFail(itemID: UUID, reason: String) async {
         guard let idx = items.firstIndex(where: { $0.id == itemID }) else { return }
-        if !items[idx].didTryServerFallback, let fallback = items[idx].serverFallbackURL {
+        if !items[idx].didTryServerFallback,
+           let fallback = items[idx].serverFallbackURL,
+           fallback != items[idx].resolvedURL {
+            logger.warning("[IDARAT-DL] Primary download failed (\(reason, privacy: .public)); retrying via serverFallbackURL")
             items[idx].didTryServerFallback = true
             items[idx].downloadedBytes = 0
             items[idx].progress = 0
             launchDownloadTask(for: items[idx], overrideURL: fallback)
-        } else {
-            markFailed(id: itemID, message: "رفض المصدر التحميل المباشر (رمز HTTP \(statusCode)).")
+            return
         }
+
+        // Last-resort on-device TikTok fallback if primary & server fallback both failed
+        if items[idx].platform == "TikTok",
+           !items[idx].resolvedURL.contains("tikwm"),
+           let onDevice = try? await ExtractorClient.shared.extractTikTokOnDevice(
+               targetURL: items[idx].sourceURL,
+               mediaType: items[idx].mediaType
+           ) {
+            logger.info("[IDARAT-DL] Retrying TikTok via on-device direct stream")
+            items[idx].didTryServerFallback = true
+            items[idx].resolvedURL = onDevice.directURL
+            items[idx].httpHeaders = onDevice.httpHeaders
+            items[idx].downloadedBytes = 0
+            items[idx].progress = 0
+            launchDownloadTask(for: items[idx])
+            return
+        }
+
+        markFailed(id: itemID, message: reason)
     }
 
-    @MainActor
-    private func finalizeStagedDownload(itemID: UUID, stagedURL: URL, suggestedName: String?) async {
+    private func finalizeStagedDownload(
+        itemID: UUID,
+        stagedURL: URL,
+        mimeType: String,
+        suggestedName: String?
+    ) async {
+        defer { endOSBackgroundKeepAlive(for: itemID) }
+
         guard let idx = items.firstIndex(where: { $0.id == itemID }) else {
             try? FileManager.default.removeItem(at: stagedURL)
             return
         }
 
         activeTasks.removeValue(forKey: itemID)
+
+        // Guard against saving HTML webpages or empty 0-byte responses as .mp4!
+        let stagedSize = (try? stagedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        if stagedSize == 0 {
+            try? FileManager.default.removeItem(at: stagedURL)
+            await attemptFallbackOrFail(itemID: itemID, reason: "الملف المستلم فارغ (0 بايت).")
+            return
+        }
+
+        if let handle = try? FileHandle(forReadingFrom: stagedURL) {
+            let headData = (try? handle.read(upToCount: 160)) ?? Data()
+            try? handle.close()
+            let prefixStr = String(decoding: headData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let expectedExt = (items[idx].filename as NSString).pathExtension.lowercased()
+            if expectedExt != "html" && (mimeType.contains("text/html") || prefixStr.hasPrefix("<!doctype html") || prefixStr.hasPrefix("<html")) {
+                try? FileManager.default.removeItem(at: stagedURL)
+                await attemptFallbackOrFail(itemID: itemID, reason: "أعاد المصدر صفحة HTML بدلاً من ملف الفيديو.")
+                return
+            }
+        }
+
         let storage = FileStorageManager.shared
         let item = items[idx]
 
@@ -365,7 +484,8 @@ extension DownloadManager: URLSessionDownloadDelegate {
         if let suggested = suggestedName,
            items[idx].didTryServerFallback,
            !suggested.isEmpty,
-           suggested != "unknown" {
+           suggested != "unknown",
+           !suggested.lowercased().hasSuffix(".html") {
             desiredName = storage.sanitizeName(suggested)
         }
 
@@ -375,7 +495,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
             try FileManager.default.moveItem(at: stagedURL, to: destinationURL)
             var finalSavedURL = destinationURL
 
-            // If user asked for audio-only in Direct Mode from a video source, convert locally to M4A
             let savedCategory = FileCategory.detect(for: destinationURL, isDirectory: false)
             if item.mediaType.isAudioOnly && savedCategory == .video {
                 items[idx].status = .convertingAudio
@@ -385,7 +504,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 }
             }
 
-            let fileSize = (try? finalSavedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? items[idx].downloadedBytes
+            let fileSize = (try? finalSavedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? stagedSize
             items[idx].filename = finalSavedURL.lastPathComponent
             items[idx].downloadedBytes = fileSize
             items[idx].totalBytes = max(items[idx].totalBytes, fileSize)
@@ -396,6 +515,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
             persistItems()
             storage.notifyChanged()
             bannerMessage = "تم حفظ «\(finalSavedURL.lastPathComponent)» بنجاح"
+            logger.info("[IDARAT-DL] Completed saved=\(finalSavedURL.lastPathComponent, privacy: .public) bytes=\(fileSize)")
         } catch {
             try? FileManager.default.removeItem(at: stagedURL)
             markFailed(id: itemID, message: "فشل حفظ الملف النهائي: \(error.localizedDescription)")

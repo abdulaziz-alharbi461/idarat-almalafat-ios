@@ -45,7 +45,7 @@ struct SettingsView: View {
                                     .font(.caption.bold())
                                     .foregroundStyle(CrimsonTheme.metallicSilver)
 
-                                TextField("http://192.168.1.100:8000", text: $settings.backendBaseURL)
+                                TextField("http://192.168.8.30:8090", text: $settings.backendBaseURL)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .keyboardType(.URL)

@@ -1,9 +1,9 @@
 @echo off
 chcp 65001 >nul
-title Idarat Al-Malafat - Media Extractor Engine (FastAPI + yt-dlp)
+title Idarat Al-Malafat - Media Extractor Engine (FastAPI + yt-dlp :8090)
 echo ========================================================
 echo   محرك استخراج الوسائط - تطبيق إدارة الملفات (iOS)
-echo   FastAPI + yt-dlp Watermark-Free Media Extractor
+echo   FastAPI + yt-dlp Watermark-Free Media Extractor (Port 8090)
 echo ========================================================
 echo.
 
@@ -24,9 +24,9 @@ python -m pip install --upgrade yt-dlp
 echo.
 echo [*] عناوين الشبكة المحلية للاتصال من الآيفون (الوضع الهجين):
 for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /c:"IPv4"') do (
-    echo     http://%%a:8000
+    echo     http://%%a:8090
 )
 echo.
-echo [*] جاري تشغيل خادم الاستخراج على المنفذ 8000...
-python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+echo [*] جاري تشغيل خادم الاستخراج على المنفذ 8090...
+python -m uvicorn main:app --host 0.0.0.0 --port 8090
 pause

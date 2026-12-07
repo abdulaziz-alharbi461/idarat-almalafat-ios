@@ -332,10 +332,15 @@ struct SmartDownloaderView: View {
 
             if item.status == .downloading || item.status == .paused || item.status == .preparing || item.status == .convertingAudio {
                 VStack(spacing: 6) {
-                    if item.status == .preparing || item.status == .convertingAudio {
-                        ProgressView()
-                            .tint(CrimsonTheme.crimsonGlow)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    if item.status == .preparing || item.status == .convertingAudio || (item.status == .downloading && item.totalBytes <= 0 && item.progress <= 0.001) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .tint(CrimsonTheme.crimsonGlow)
+                            Text(item.downloadedBytes > 0 ? "جاري استلام البيانات (\(item.formattedSizeProgress))..." : item.status.arabicLabel)
+                                .font(.caption2)
+                                .foregroundStyle(CrimsonTheme.metallicSilver)
+                            Spacer()
+                        }
                     } else {
                         ProgressView(value: item.progress)
                             .tint(CrimsonTheme.crimsonGlow)

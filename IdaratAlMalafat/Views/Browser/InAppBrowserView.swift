@@ -264,10 +264,10 @@ struct InAppBrowserView: View {
             headers["Cookie"] = media.cookies
         }
 
-        // In Hybrid mode on social pages, pass pageURL to FastAPI yt-dlp for highest-res clean stream;
-        // in Direct mode (or when a direct MP4 stream was captured and mode == .direct), download mediaURL directly!
-        let useDirectCapturedStream = (settings.engineMode == .direct && media.isDirectStream)
-        let targetLink = useDirectCapturedStream ? media.mediaURL : (settings.engineMode == .hybrid ? media.pageURL : media.mediaURL)
+        // Only force direct stream download if WKWebView captured an actual direct media stream URL;
+        // when `isDirectStream` is false (social video page using MSE blob:), always resolve via ExtractorClient!
+        let useDirectCapturedStream = media.isDirectStream && (settings.engineMode == .direct || !media.mediaURL.isEmpty)
+        let targetLink = useDirectCapturedStream ? media.mediaURL : media.pageURL
 
         Task {
             await downloadManager.startSmartDownload(

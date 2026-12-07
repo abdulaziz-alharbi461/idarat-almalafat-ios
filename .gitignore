@@ -4,7 +4,10 @@
 xcuserdata/
 DerivedData/
 build/
+dist/
+sideload-tools/
 *.ipa
+*.mobiledevicepairing
 *.dSYM.zip
 *.dSYM
 

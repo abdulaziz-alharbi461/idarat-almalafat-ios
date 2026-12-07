@@ -1,26 +1,34 @@
 from __future__ import annotations
 
-import os
+import logging
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
+import httpx
 import yt_dlp
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("idarat.extractor")
 
 app = FastAPI(
     title="Idarat Al-Malafat Media Extractor Engine",
     description="Watermark-free media extraction engine powered by FastAPI + yt-dlp for the Native iOS File Manager app.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -33,6 +41,33 @@ app.add_middleware(
 
 TEMP_DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "idarat_almalafat_cache"
 TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+# Short-lived in-memory stream session cache so cookie/IP-bound CDNs (like TikTok)
+# stream immediately at LAN speed without re-running yt-dlp JS challenge twice.
+STREAM_CACHE: dict[str, dict[str, Any]] = {}
+STREAM_CACHE_TTL_SEC = 1800
+
+
+def resolve_ffmpeg_path() -> str | None:
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return exe
+    except Exception:
+        pass
+    return None
+
+
+def prune_stream_cache() -> None:
+    now = time.time()
+    expired = [k for k, v in STREAM_CACHE.items() if now - v.get("created_at", 0) > STREAM_CACHE_TTL_SEC]
+    for k in expired:
+        STREAM_CACHE.pop(k, None)
 
 
 class ExtractRequest(BaseModel):
@@ -73,6 +108,7 @@ class ExtractResponse(BaseModel):
     filesize: int | None = None
     watermark_free: bool = True
     direct_url: str
+    raw_cdn_url: str | None = None
     server_stream_url: str
     http_headers: dict[str, str] = Field(default_factory=dict)
     formats: list[FormatOption] = Field(default_factory=list)
@@ -103,10 +139,8 @@ def detect_platform(url: str, extractor: str | None = None) -> str:
 def is_watermarked_format(fmt: dict[str, Any]) -> bool:
     fid = str(fmt.get("format_id") or "").lower()
     fnote = str(fmt.get("format_note") or "").lower()
-    url = str(fmt.get("url") or "").lower()
     if "watermark" in fid or "watermarked" in fnote:
         return True
-    # TikTok download_addr sometimes carries a watermark when play_addr is also present
     if fid.startswith("download") and "watermark" in fnote:
         return True
     return False
@@ -122,10 +156,8 @@ def is_ios_compatible_video(fmt: dict[str, Any]) -> bool:
         return False
     if ext not in ("mp4", "mov", "m4v"):
         return False
-    # Prefer H.264 / HEVC so iOS AVPlayer and Photos Library natively accept the file
     if any(vcodec.startswith(prefix) for prefix in ("avc", "h264", "hvc", "hev", "mp4v")):
         return True
-    # Some extractors (TikTok, Instagram, X) set vcodec to "unknown" or "h264" on progressive mp4
     if vcodec in ("unknown", "h265"):
         return True
     return ext == "mp4" and not any(vcodec.startswith(bad) for bad in ("vp09", "vp9", "av01"))
@@ -134,7 +166,6 @@ def is_ios_compatible_video(fmt: dict[str, Any]) -> bool:
 def is_progressive_with_audio(fmt: dict[str, Any]) -> bool:
     acodec = (fmt.get("acodec") or "").lower()
     vcodec = (fmt.get("vcodec") or "").lower()
-    # In TikTok/Twitter/Instagram progressive MP4s, acodec may be mp4a or unknown (not "none")
     return vcodec != "none" and acodec != "none"
 
 
@@ -187,7 +218,6 @@ def select_best_format(
             and (f.get("acodec") not in (None, "none"))
             and "m3u8" not in str(f.get("protocol") or "")
         ]
-        # Prefer m4a/mp3 progressive streams for native iOS playback
         audio_candidates.sort(
             key=lambda f: (
                 1 if str(f.get("ext") or "").lower() in ("m4a", "mp3", "aac") else 0,
@@ -199,7 +229,6 @@ def select_best_format(
         if audio_candidates:
             return audio_candidates[0], parsed_options
 
-    # Video candidates: progressive (has both video + audio), iOS-compatible MP4, watermark-free first
     progressive_candidates = [
         f
         for f in raw_formats
@@ -221,7 +250,6 @@ def select_best_format(
         progressive_candidates.sort(key=video_sort_key, reverse=True)
         return progressive_candidates[0], parsed_options
 
-    # Fallback if extractor only returned single-URL or split formats
     any_url_formats = [f for f in raw_formats if f.get("url")]
     if any_url_formats:
         any_url_formats.sort(key=video_sort_key, reverse=True)
@@ -234,25 +262,26 @@ def select_best_format(
 
 
 def build_ydl_opts() -> dict[str, Any]:
-    return {
+    opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
         "nocheckcertificate": False,
         "extract_flat": False,
-        # Prefer watermark-free H.264/MP4 progressive streams where possible
         "extractor_args": {
             "youtube": {"player_client": ["ios", "web"]},
         },
     }
+    ffmpeg_exe = resolve_ffmpeg_path()
+    if ffmpeg_exe:
+        opts["ffmpeg_location"] = ffmpeg_exe
+    return opts
 
 
-def extract_cookie_header(ydl: yt_dlp.YoutubeDL, target_url: str) -> str | None:
+def extract_cookie_header(ydl: yt_dlp.YoutubeDL) -> str | None:
     try:
-        cookies = []
-        for cookie in ydl.cookiejar:
-            cookies.append(f"{cookie.name}={cookie.value}")
+        cookies = [f"{c.name}={c.value}" for c in ydl.cookiejar]
         return "; ".join(cookies) if cookies else None
     except Exception:
         return None
@@ -260,7 +289,7 @@ def extract_cookie_header(ydl: yt_dlp.YoutubeDL, target_url: str) -> str | None:
 
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
-    ffmpeg_path = shutil.which("ffmpeg")
+    ffmpeg_path = resolve_ffmpeg_path()
     return {
         "status": "ok",
         "service": "Idarat Al-Malafat Media Extractor",
@@ -303,9 +332,11 @@ def update_ytdlp() -> dict[str, Any]:
 @app.post("/api/extract", response_model=ExtractResponse)
 def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
     target_url = payload.url.strip()
+    logger.info("Extract request from %s for URL: %s (type=%s)", request.client.host if request.client else "client", target_url, payload.media_type)
     if not target_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط صالح يبدأ بـ http أو https.")
 
+    prune_stream_cache()
     ydl_opts = build_ydl_opts()
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -328,15 +359,17 @@ def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
             raw_headers.update(chosen_fmt.get("http_headers") or {})
             headers = {str(k): str(v) for k, v in raw_headers.items() if v}
 
-            cookie_header = extract_cookie_header(ydl, chosen_fmt.get("url") or target_url)
+            cookie_header = extract_cookie_header(ydl)
             if cookie_header and "Cookie" not in headers:
                 headers["Cookie"] = cookie_header
 
     except yt_dlp.utils.DownloadError as exc:
+        logger.warning("yt-dlp DownloadError for %s: %s", target_url, exc)
         raise HTTPException(status_code=422, detail=f"تعذر استخراج المقطع: {exc}") from exc
     except HTTPException:
         raise
     except Exception as exc:
+        logger.exception("Unexpected extraction error for %s", target_url)
         raise HTTPException(status_code=500, detail=f"خطأ داخلي أثناء الاستخراج: {exc}") from exc
 
     title = str(info.get("title") or "مقطع بدون عنوان").strip()
@@ -357,7 +390,21 @@ def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
     filesize = int(filesize_raw) if isinstance(filesize_raw, (int, float)) else None
     wm_free = not is_watermarked_format(chosen_fmt)
 
+    raw_cdn_url = str(chosen_fmt["url"])
     base_url = str(request.base_url).rstrip("/")
+
+    # Register fast zero-reextraction proxy stream token
+    stream_token = uuid.uuid4().hex
+    STREAM_CACHE[stream_token] = {
+        "url": raw_cdn_url,
+        "headers": headers,
+        "filename": f"{clean_name}.{ext}",
+        "ext": ext,
+        "filesize": filesize,
+        "created_at": time.time(),
+    }
+    proxy_stream_url = f"{base_url}/api/proxy-stream/{stream_token}"
+
     stream_params = (
         f"url={quote(target_url, safe='')}"
         f"&media_type={payload.media_type}"
@@ -365,6 +412,21 @@ def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
         f"&quality={quote(payload.preferred_quality, safe='')}"
     )
     server_stream_url = f"{base_url}/api/server-download?{stream_params}"
+
+    # When a platform binds CDN URLs to extractor session cookies/IP (e.g., TikTok tt_chain_token),
+    # serve primary `direct_url` through our instant LAN proxy stream to prevent HTTP 403 on iOS!
+    needs_session_proxy = ("Cookie" in headers) or (platform == "TikTok")
+    primary_download_url = proxy_stream_url if needs_session_proxy else raw_cdn_url
+    client_headers = {} if needs_session_proxy else headers
+
+    logger.info(
+        "Extracted '%s' [%s] res=%s size=%s proxy=%s",
+        clean_name[:40],
+        platform,
+        resolution,
+        filesize,
+        needs_session_proxy,
+    )
 
     return ExtractResponse(
         success=True,
@@ -378,11 +440,53 @@ def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
         ext=ext,
         filesize=filesize,
         watermark_free=wm_free,
-        direct_url=str(chosen_fmt["url"]),
+        direct_url=primary_download_url,
+        raw_cdn_url=raw_cdn_url,
         server_stream_url=server_stream_url,
-        http_headers=headers,
+        http_headers=client_headers,
         formats=all_options[:15],
     )
+
+
+@app.get("/api/proxy-stream/{token}")
+async def proxy_stream(token: str) -> StreamingResponse:
+    entry = STREAM_CACHE.get(token)
+    if not entry:
+        raise HTTPException(status_code=404, detail="انتهت صلاحية رابط البث المؤقت، أعد المحاولة.")
+
+    target_url = entry["url"]
+    headers = dict(entry.get("headers") or {})
+    ext = entry.get("ext", "mp4")
+    media_mime = "audio/mp4" if ext == "m4a" else ("audio/mpeg" if ext == "mp3" else "video/mp4")
+
+    client = httpx.AsyncClient(follow_redirects=True, timeout=60.0)
+    req = client.build_request("GET", target_url, headers=headers)
+    upstream = await client.send(req, stream=True)
+
+    if upstream.status_code >= 400:
+        await upstream.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=upstream.status_code, detail=f"رفض خادم المنصة البث (HTTP {upstream.status_code})")
+
+    resp_headers: dict[str, str] = {}
+    if "content-length" in upstream.headers:
+        resp_headers["Content-Length"] = upstream.headers["content-length"]
+    elif entry.get("filesize"):
+        resp_headers["Content-Length"] = str(entry["filesize"])
+
+    safe_ascii_name = f"media.{ext}"
+    encoded_utf8 = quote(entry["filename"])
+    resp_headers["Content-Disposition"] = f"attachment; filename=\"{safe_ascii_name}\"; filename*=UTF-8''{encoded_utf8}"
+
+    async def byte_iterator():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(byte_iterator(), media_type=media_mime, headers=resp_headers)
 
 
 def _cleanup_file(path: Path) -> None:
@@ -401,14 +505,10 @@ def server_download(
     audio_format: Literal["m4a", "mp3"] = Query(default="m4a"),
     quality: str = Query(default="best"),
 ) -> FileResponse:
-    """
-    Fallback endpoint used automatically by the iOS app in Hybrid Mode whenever a platform CDN
-    (e.g., TikTok session-bound URLs or DASH muxing) blocks direct client downloads or requires
-    server-side audio conversion/remuxing via yt-dlp.
-    """
     job_id = uuid.uuid4().hex[:12]
     outtmpl = str(TEMP_DOWNLOAD_DIR / f"{job_id}.%(ext)s")
-    has_ffmpeg = shutil.which("ffmpeg") is not None
+    ffmpeg_exe = resolve_ffmpeg_path()
+    has_ffmpeg = ffmpeg_exe is not None
 
     ydl_opts = build_ydl_opts()
     ydl_opts["outtmpl"] = outtmpl
@@ -464,4 +564,4 @@ def server_download(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8090)
