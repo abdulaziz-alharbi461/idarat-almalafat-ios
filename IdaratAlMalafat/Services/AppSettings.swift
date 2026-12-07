@@ -5,7 +5,7 @@ import SwiftUI
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
-    static let defaultBackendURL = "http://192.168.8.30:8090"
+    nonisolated static let defaultBackendURL = "http://192.168.8.30:8090"
 
     @AppStorage("engine_mode") var engineModeRaw: String = DownloadEngineMode.hybrid.rawValue
     @AppStorage("backend_base_url") var backendBaseURL: String = AppSettings.defaultBackendURL
@@ -69,7 +69,7 @@ final class AppSettings: ObservableObject {
         return unique
     }
 
-    static func normalizeBaseURL(_ raw: String) -> String {
+    nonisolated static func normalizeBaseURL(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
