@@ -104,10 +104,13 @@ struct SettingsView: View {
 
                     // 3. Downloader & Browser Preferences
                     Section {
+                        Toggle("الحفظ التلقائي في ألبوم «إدارة الملفات» بالصور", isOn: $settings.autoSaveToPhotosAlbum)
+                            .tint(CrimsonTheme.crimsonGlow)
+
                         Toggle("اكتشاف الروابط تلقائياً من الحافظة", isOn: $settings.autoDetectClipboard)
                             .tint(CrimsonTheme.crimsonGlow)
 
-                        Toggle("حفظ الفيديو في مجلد «التنزيلات» الفرعي", isOn: $settings.saveToDownloadsSubfolder)
+                        Toggle("تصنيف الملفات في مجلدات (التنزيلات / الصوتيات / المستندات)", isOn: $settings.saveToDownloadsSubfolder)
                             .tint(CrimsonTheme.crimsonGlow)
 
                         Picker("الجودة الافتراضية", selection: Binding(
@@ -119,7 +122,9 @@ struct SettingsView: View {
                             }
                         }
                     } header: {
-                        Text("خيارات التحميل")
+                        Text("خيارات التحميل وألبوم الصور")
+                    } footer: {
+                        Text("عند تفعيل الحفظ التلقائي، تُحفظ الفيديوهات والصور فوراً داخل ألبوم مستقل باسم «إدارة الملفات» في تطبيق الصور بالآيفون، بينما تُحفظ الصوتيات والمستندات في مجلداتها داخل «ملفاتي».")
                     }
                     .listRowBackground(CrimsonTheme.cardBackground)
 

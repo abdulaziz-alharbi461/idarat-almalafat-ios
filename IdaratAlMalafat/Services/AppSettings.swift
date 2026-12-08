@@ -6,6 +6,7 @@ final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
     nonisolated static let defaultBackendURL = "http://192.168.8.30:8090"
+    nonisolated static let customPhotosAlbumName = "إدارة الملفات"
 
     @AppStorage("engine_mode") var engineModeRaw: String = DownloadEngineMode.hybrid.rawValue
     @AppStorage("backend_base_url") var backendBaseURL: String = AppSettings.defaultBackendURL
@@ -14,9 +15,9 @@ final class AppSettings: ObservableObject {
     @AppStorage("use_server_fallback") var useServerFallback: Bool = true
     @AppStorage("browser_home_url") var browserHomeURL: String = "https://www.tiktok.com"
     @AppStorage("save_to_downloads_subfolder") var saveToDownloadsSubfolder: Bool = true
+    @AppStorage("auto_save_to_photos_album") var autoSaveToPhotosAlbum: Bool = true
 
     private init() {
-        // Migrate old legacy default subnet/port to the active LAN FastAPI port 8090
         let legacyDefaults: Set<String> = [
             "http://192.168.1.100:8000",
             "http://192.168.8.30:8000",
@@ -48,7 +49,6 @@ final class AppSettings: ObservableObject {
         Self.normalizeBaseURL(backendBaseURL)
     }
 
-    /// Ordered candidate FastAPI endpoints (user URL, LAN Wi-Fi IP, and iOS USB Hotspot IP)
     var candidateBackendURLs: [String] {
         let candidates = [
             normalizedBackendURL,

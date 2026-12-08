@@ -31,6 +31,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var thumbnailURL: String?
     var resolution: String
     var mediaType: RequestedMediaType
+    var detectedKind: DetectedMediaKind
     var status: DownloadStatus
     var progress: Double
     var downloadedBytes: Int64
@@ -38,6 +39,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var speedBytesPerSec: Double
     var errorMessage: String?
     var savedRelativePath: String?
+    var savedToPhotosAlbum: Bool
     var createdAt: Date
     var httpHeaders: [String: String]
     var didTryServerFallback: Bool
@@ -53,6 +55,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         thumbnailURL: String? = nil,
         resolution: String = "HD",
         mediaType: RequestedMediaType = .videoMP4,
+        detectedKind: DetectedMediaKind = .video,
         status: DownloadStatus = .preparing,
         progress: Double = 0,
         downloadedBytes: Int64 = 0,
@@ -60,6 +63,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         speedBytesPerSec: Double = 0,
         errorMessage: String? = nil,
         savedRelativePath: String? = nil,
+        savedToPhotosAlbum: Bool = false,
         createdAt: Date = Date(),
         httpHeaders: [String: String] = [:],
         didTryServerFallback: Bool = false
@@ -74,6 +78,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         self.thumbnailURL = thumbnailURL
         self.resolution = resolution
         self.mediaType = mediaType
+        self.detectedKind = detectedKind
         self.status = status
         self.progress = progress
         self.downloadedBytes = downloadedBytes
@@ -81,9 +86,44 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         self.speedBytesPerSec = speedBytesPerSec
         self.errorMessage = errorMessage
         self.savedRelativePath = savedRelativePath
+        self.savedToPhotosAlbum = savedToPhotosAlbum
         self.createdAt = createdAt
         self.httpHeaders = httpHeaders
         self.didTryServerFallback = didTryServerFallback
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, sourceURL, resolvedURL, serverFallbackURL, title, filename, platform
+        case thumbnailURL, resolution, mediaType, detectedKind, status, progress
+        case downloadedBytes, totalBytes, speedBytesPerSec, errorMessage
+        case savedRelativePath, savedToPhotosAlbum, createdAt, httpHeaders, didTryServerFallback
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        sourceURL = try c.decode(String.self, forKey: .sourceURL)
+        resolvedURL = try c.decode(String.self, forKey: .resolvedURL)
+        serverFallbackURL = try c.decodeIfPresent(String.self, forKey: .serverFallbackURL)
+        title = try c.decode(String.self, forKey: .title)
+        filename = try c.decode(String.self, forKey: .filename)
+        platform = try c.decode(String.self, forKey: .platform)
+        thumbnailURL = try c.decodeIfPresent(String.self, forKey: .thumbnailURL)
+        resolution = try c.decode(String.self, forKey: .resolution)
+        mediaType = try c.decode(RequestedMediaType.self, forKey: .mediaType)
+        detectedKind = try c.decodeIfPresent(DetectedMediaKind.self, forKey: .detectedKind)
+            ?? (mediaType.isAudioOnly ? .audio : .video)
+        status = try c.decode(DownloadStatus.self, forKey: .status)
+        progress = try c.decode(Double.self, forKey: .progress)
+        downloadedBytes = try c.decode(Int64.self, forKey: .downloadedBytes)
+        totalBytes = try c.decode(Int64.self, forKey: .totalBytes)
+        speedBytesPerSec = try c.decode(Double.self, forKey: .speedBytesPerSec)
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        savedRelativePath = try c.decodeIfPresent(String.self, forKey: .savedRelativePath)
+        savedToPhotosAlbum = try c.decodeIfPresent(Bool.self, forKey: .savedToPhotosAlbum) ?? false
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        httpHeaders = try c.decodeIfPresent([String: String].self, forKey: .httpHeaders) ?? [:]
+        didTryServerFallback = try c.decodeIfPresent(Bool.self, forKey: .didTryServerFallback) ?? false
     }
 
     var formattedSizeProgress: String {

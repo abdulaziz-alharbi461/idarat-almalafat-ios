@@ -15,9 +15,9 @@ enum ExtractorError: LocalizedError {
         case .backendUnreachable(let details):
             return "تعذر الاتصال بمحرك الاستخراج المحلي (FastAPI:8090). تأكد من تشغيل الخادم على الكمبيوتر أو اتصال الشبكة. (\(details))"
         case .directModeSocialLinkRequiresBrowserOrHybrid(let platform):
-            return "هذا رابط صفحة \(platform) وليس ملف فيديو مباشر. فعّل «الوضع الهجين» في الإعدادات أو افتح المقطع في تبويب «المتصفح»."
+            return "هذا رابط صفحة \(platform) وليس ملف وسائط مباشر. فعّل «الوضع الهجين» في الإعدادات أو افتح المقطع في تبويب «المتصفح»."
         case .htmlPageNotMediaFile(let host):
-            return "الرابط من (\(host)) أعاد صفحة ويب HTML وليس ملف فيديو أو صوت صالحاً للتحميل."
+            return "الرابط من (\(host)) أعاد صفحة ويب HTML وليس ملف وسائط أو مستنداً صالحاً للتحميل."
         case .serverReturnedError(let message):
             return message
         }
@@ -31,6 +31,7 @@ struct ResolvedDownloadSpec {
     let title: String
     let filename: String
     let platform: String
+    let detectedKind: DetectedMediaKind
     let thumbnailURL: String?
     let resolution: String
     let expectedBytes: Int64
@@ -46,6 +47,7 @@ private struct TikWMResponse: Decodable {
         let play: String?
         let hdplay: String?
         let music: String?
+        let images: [String]?
         let size: Int64?
         let hd_size: Int64?
         let music_info: MusicInfo?
@@ -61,18 +63,44 @@ private struct TikWMResponse: Decodable {
     let data: TikWMData?
 }
 
+private struct FxTwitterResponse: Decodable {
+    struct Tweet: Decodable {
+        struct Author: Decodable { let name: String? }
+        struct MediaContainer: Decodable {
+            struct MediaObj: Decodable {
+                let type: String?
+                let url: String?
+                let thumbnail_url: String?
+                let width: Int?
+                let height: Int?
+            }
+            let all: [MediaObj]?
+            let photos: [MediaObj]?
+        }
+        let text: String?
+        let author: Author?
+        let media: MediaContainer?
+    }
+    let tweet: Tweet?
+}
+
 actor ExtractorClient {
     static let shared = ExtractorClient()
 
     private let logger = Logger(subsystem: "com.personal.idaratalmalafat", category: "Extractor")
 
-    private let directFileExtensions: Set<String> = [
-        "mp4", "mov", "m4v", "webm", "mkv", "avi", "m3u8",
-        "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus",
-        "pdf", "zip", "rar", "7z", "ipa", "png", "jpg", "jpeg", "webp", "gif", "txt", "json"
+    private let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "m3u8"]
+    private let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp"]
+    private let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"]
+    private let documentExtensions: Set<String> = [
+        "pdf", "zip", "rar", "7z", "tar", "gz", "ipa",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "json", "epub"
     ]
 
-    /// Extracts the first clean HTTP/HTTPS URL even if the user pasted surrounding share caption text.
+    private var directFileExtensions: Set<String> {
+        videoExtensions.union(imageExtensions).union(audioExtensions).union(documentExtensions)
+    }
+
     nonisolated func extractFirstHTTPURL(from rawText: String) -> URL? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -97,6 +125,27 @@ actor ExtractorClient {
         return nil
     }
 
+    nonisolated func classifyMediaKind(ext: String, mimeType: String = "") -> DetectedMediaKind {
+        let e = ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let m = mimeType.lowercased()
+        if ["mp4", "mov", "m4v", "webm", "mkv", "avi"].contains(e) || m.hasPrefix("video/") {
+            return .video
+        }
+        if ["jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp"].contains(e) || m.hasPrefix("image/") {
+            return .image
+        }
+        if ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"].contains(e) || m.hasPrefix("audio/") {
+            return .audio
+        }
+        return .document
+    }
+
+    private func hostMatches(_ host: String, _ domain: String) -> Bool {
+        let h = host.lowercased()
+        let d = domain.lowercased()
+        return h == d || h.hasSuffix("." + d)
+    }
+
     func isLikelySocialPlatformPage(_ url: URL) -> String? {
         let host = (url.host ?? "").lowercased()
         let pathExt = url.pathExtension.lowercased()
@@ -105,15 +154,18 @@ actor ExtractorClient {
         }
         let cdnHints = [
             "tiktokcdn", "byteoversea", "ibyteimg", "muscdn", "tikwm.com",
-            "cdninstagram", "fbcdn.net", "googlevideo.com", "twimg.com", "akamaihd"
+            "cdninstagram", "fbcdn.net", "googlevideo.com", "twimg.com", "pinimg.com", "akamaihd"
         ]
         if cdnHints.contains(where: { host.contains($0) }) {
             return nil
         }
-        if host.contains("tiktok.com") { return "TikTok" }
-        if host.contains("instagram.com") { return "Instagram" }
-        if host.contains("twitter.com") || host == "x.com" || host.hasSuffix(".x.com") || host == "t.co" { return "X (Twitter)" }
-        if host.contains("youtube.com") || host.contains("youtu.be") { return "YouTube" }
+        if hostMatches(host, "tiktok.com") { return "TikTok" }
+        if hostMatches(host, "instagram.com") { return "Instagram" }
+        if hostMatches(host, "twitter.com") || hostMatches(host, "x.com") || hostMatches(host, "t.co") { return "X (Twitter)" }
+        if hostMatches(host, "youtube.com") || hostMatches(host, "youtu.be") { return "YouTube" }
+        if hostMatches(host, "facebook.com") || hostMatches(host, "fb.watch") || hostMatches(host, "fb.com") { return "Facebook" }
+        if hostMatches(host, "snapchat.com") { return "Snapchat" }
+        if hostMatches(host, "pinterest.com") || hostMatches(host, "pin.it") || host.contains(".pinterest.") { return "Pinterest" }
         return nil
     }
 
@@ -123,7 +175,7 @@ actor ExtractorClient {
             return true
         }
         let host = (url.host ?? "").lowercased()
-        let cdnHints = ["tiktokcdn", "byteoversea", "cdninstagram", "fbcdn.net", "googlevideo.com", "twimg.com"]
+        let cdnHints = ["tiktokcdn", "byteoversea", "cdninstagram", "fbcdn.net", "googlevideo.com", "twimg.com", "pinimg.com"]
         if cdnHints.contains(where: { host.contains($0) }) {
             return true
         }
@@ -134,7 +186,8 @@ actor ExtractorClient {
         return false
     }
 
-    func resolve(
+    /// Resolves single or multi-item (Carousel) media & file downloads across all supported platforms.
+    func resolveAll(
         rawURL: String,
         mode: DownloadEngineMode,
         backendBaseURL: String,
@@ -142,7 +195,7 @@ actor ExtractorClient {
         mediaType: RequestedMediaType,
         quality: PreferredVideoQuality,
         customHeaders: [String: String] = [:]
-    ) async throws -> ResolvedDownloadSpec {
+    ) async throws -> [ResolvedDownloadSpec] {
         guard let url = extractFirstHTTPURL(from: rawURL) else {
             logger.error("[IDARAT-EXT] Invalid URL input: \(rawURL, privacy: .public)")
             throw ExtractorError.invalidURL
@@ -151,24 +204,28 @@ actor ExtractorClient {
         let socialPlatform = isLikelySocialPlatformPage(url)
         logger.info("[IDARAT-EXT] Resolving URL=\(cleanURLString, privacy: .public) mode=\(mode.rawValue, privacy: .public) platform=\(socialPlatform ?? "direct", privacy: .public)")
 
-        // 1. Direct media asset URL -> inspect directly without backend overhead
+        // 1. Direct media/document/archive asset URL
         if isLikelyDirectAssetURL(url) {
-            return try await inspectDirectURL(url: url, mediaType: mediaType, customHeaders: customHeaders)
+            let spec = try await inspectDirectURL(url: url, mediaType: mediaType, customHeaders: customHeaders)
+            return [spec]
         }
 
-        // 2. Direct Mode -> support native on-device TikTok extraction, or direct non-HTML files
+        // 2. Direct Mode
         if mode == .direct {
             if socialPlatform == "TikTok" {
-                logger.info("[IDARAT-EXT] Direct mode TikTok link detected -> using on-device TikTok extractor")
                 return try await extractTikTokOnDevice(targetURL: cleanURLString, mediaType: mediaType)
+            }
+            if socialPlatform == "X (Twitter)", !mediaType.isAudioOnly,
+               let xSpecs = try? await extractXTwitterOnDevice(targetURL: cleanURLString) {
+                return xSpecs
             }
             if let socialName = socialPlatform {
                 throw ExtractorError.directModeSocialLinkRequiresBrowserOrHybrid(socialName)
             }
-            return try await inspectDirectURL(url: url, mediaType: mediaType, customHeaders: customHeaders)
+            return [try await inspectDirectURL(url: url, mediaType: mediaType, customHeaders: customHeaders)]
         }
 
-        // 3. Hybrid Mode -> Probe candidate FastAPI endpoints quickly (~2.8s) to avoid 45s dead-IP freeze
+        // 3. Hybrid Mode -> Fast parallel probe across configured URL, LAN IP, and USB Hotspot IP
         let allCandidates = candidateBackends.isEmpty ? [backendBaseURL] : candidateBackends
         if let activeBackend = await findReachableBackend(candidates: allCandidates) {
             logger.info("[IDARAT-EXT] Found reachable FastAPI backend at \(activeBackend, privacy: .public)")
@@ -180,24 +237,30 @@ actor ExtractorClient {
                     quality: quality
                 )
             } catch {
-                logger.warning("[IDARAT-EXT] Backend extract failed (\(error.localizedDescription, privacy: .public)); checking on-device fallback")
+                logger.warning("[IDARAT-EXT] Backend extract failed (\(error.localizedDescription, privacy: .public)); checking on-device fallbacks")
                 if socialPlatform == "TikTok",
-                   let fallbackSpec = try? await extractTikTokOnDevice(targetURL: cleanURLString, mediaType: mediaType) {
-                    return fallbackSpec
+                   let fallbackSpecs = try? await extractTikTokOnDevice(targetURL: cleanURLString, mediaType: mediaType) {
+                    return fallbackSpecs
+                }
+                if socialPlatform == "X (Twitter)", !mediaType.isAudioOnly,
+                   let xSpecs = try? await extractXTwitterOnDevice(targetURL: cleanURLString) {
+                    return xSpecs
                 }
                 throw error
             }
         }
 
-        // 4. Automatic On-Device Fallback when local FastAPI PC server is offline/unreachable!
-        logger.warning("[IDARAT-EXT] No FastAPI backend reachable among \(allCandidates.joined(separator: ","), privacy: .public)")
+        // 4. Automatic On-Device Fallbacks when local FastAPI server is offline/unreachable
+        logger.warning("[IDARAT-EXT] No FastAPI backend reachable; attempting native on-device fallbacks")
         if socialPlatform == "TikTok" {
-            logger.info("[IDARAT-EXT] Falling back to built-in on-device TikTok watermark-free extractor")
             return try await extractTikTokOnDevice(targetURL: cleanURLString, mediaType: mediaType)
         }
-
+        if socialPlatform == "X (Twitter)", !mediaType.isAudioOnly,
+           let xSpecs = try? await extractXTwitterOnDevice(targetURL: cleanURLString) {
+            return xSpecs
+        }
         if socialPlatform == nil {
-            return try await inspectDirectURL(url: url, mediaType: mediaType, customHeaders: customHeaders)
+            return [try await inspectDirectURL(url: url, mediaType: mediaType, customHeaders: customHeaders)]
         }
 
         throw ExtractorError.backendUnreachable("لم يستجب الخادم على \(backendBaseURL)")
@@ -209,7 +272,6 @@ actor ExtractorClient {
         let valid = candidates.map { AppSettings.normalizeBaseURL($0) }.filter { !$0.isEmpty }
         guard !valid.isEmpty else { return nil }
 
-        // Probe primary candidate first with tight 2.5s timeout so user preference wins if online
         if let first = valid.first, await probeSingleBackend(first, timeout: 2.5) {
             return first
         }
@@ -251,9 +313,9 @@ actor ExtractorClient {
         }
     }
 
-    // MARK: - Native On-Device TikTok Watermark-Free Fallback
+    // MARK: - Native On-Device TikTok & X/Twitter Fallbacks
 
-    func extractTikTokOnDevice(targetURL: String, mediaType: RequestedMediaType) async throws -> ResolvedDownloadSpec {
+    func extractTikTokOnDevice(targetURL: String, mediaType: RequestedMediaType) async throws -> [ResolvedDownloadSpec] {
         guard let apiEndpoint = URL(string: "https://www.tikwm.com/api/") else {
             throw ExtractorError.invalidURL
         }
@@ -274,26 +336,51 @@ actor ExtractorClient {
 
         let decoded = try JSONDecoder().decode(TikWMResponse.self, from: data)
         guard decoded.code == 0, let item = decoded.data else {
-            throw ExtractorError.serverReturnedError(decoded.msg ?? "لم يتم العثور على رابط الفيديو الخالي من العلامة المائية.")
+            throw ExtractorError.serverReturnedError(decoded.msg ?? "لم يتم العثور على رابط الوسائط الخالي من العلامة المائية.")
         }
 
         let rawTitle = (item.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? "TikTok_\(item.id ?? String(Int(Date().timeIntervalSince1970)))"
         let cleanTitle = sanitizeTitle(rawTitle)
+        let uaHeader = ["User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)"]
 
         if mediaType.isAudioOnly {
             if let musicURL = item.music ?? item.music_info?.play, !musicURL.isEmpty {
+                return [
+                    ResolvedDownloadSpec(
+                        sourceURL: targetURL,
+                        directURL: normalizeRelativeTikWMURL(musicURL),
+                        serverFallbackURL: nil,
+                        title: cleanTitle,
+                        filename: "\(cleanTitle).mp3",
+                        platform: "TikTok",
+                        detectedKind: .audio,
+                        thumbnailURL: item.origin_cover ?? item.cover,
+                        resolution: "صوت فقط (Audio)",
+                        expectedBytes: 0,
+                        httpHeaders: uaHeader
+                    )
+                ]
+            }
+        }
+
+        // TikTok Photo Slideshow Carousel support!
+        if let images = item.images, !images.isEmpty {
+            return images.enumerated().map { idx, imgURL in
+                let suffix = images.count > 1 ? "_\(idx + 1)" : ""
+                let fullURL = normalizeRelativeTikWMURL(imgURL)
                 return ResolvedDownloadSpec(
                     sourceURL: targetURL,
-                    directURL: normalizeRelativeTikWMURL(musicURL),
+                    directURL: fullURL,
                     serverFallbackURL: nil,
-                    title: cleanTitle,
-                    filename: "\(cleanTitle).mp3",
+                    title: "\(cleanTitle)\(suffix)",
+                    filename: "\(cleanTitle)\(suffix).jpg",
                     platform: "TikTok",
-                    thumbnailURL: item.origin_cover ?? item.cover,
-                    resolution: "صوت فقط (Audio)",
+                    detectedKind: .image,
+                    thumbnailURL: fullURL,
+                    resolution: "صورة بدون علامة",
                     expectedBytes: 0,
-                    httpHeaders: ["User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)"]
+                    httpHeaders: uaHeader
                 )
             }
         }
@@ -304,20 +391,76 @@ actor ExtractorClient {
 
         let expectedSize = item.hd_size ?? item.size ?? 0
         let streamURL = normalizeRelativeTikWMURL(videoStream)
-        logger.info("[IDARAT-EXT] On-device TikTok resolved stream size=\(expectedSize)")
+        return [
+            ResolvedDownloadSpec(
+                sourceURL: targetURL,
+                directURL: streamURL,
+                serverFallbackURL: item.play.map { normalizeRelativeTikWMURL($0) },
+                title: cleanTitle,
+                filename: "\(cleanTitle).mp4",
+                platform: "TikTok",
+                detectedKind: .video,
+                thumbnailURL: item.origin_cover ?? item.cover,
+                resolution: item.hdplay != nil ? "HD بدون علامة" : "بدون علامة",
+                expectedBytes: expectedSize,
+                httpHeaders: uaHeader
+            )
+        ]
+    }
 
-        return ResolvedDownloadSpec(
-            sourceURL: targetURL,
-            directURL: streamURL,
-            serverFallbackURL: item.play.map { normalizeRelativeTikWMURL($0) },
-            title: cleanTitle,
-            filename: "\(cleanTitle).mp4",
-            platform: "TikTok",
-            thumbnailURL: item.origin_cover ?? item.cover,
-            resolution: item.hdplay != nil ? "HD بدون علامة" : "بدون علامة",
-            expectedBytes: expectedSize,
-            httpHeaders: ["User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)"]
-        )
+    func extractXTwitterOnDevice(targetURL: String) async throws -> [ResolvedDownloadSpec] {
+        let pattern = #"(?:twitter\.com|x\.com)/[^/]+/status/(\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: targetURL, range: NSRange(targetURL.startIndex..., in: targetURL)),
+              let idRange = Range(match.range(at: 1), in: targetURL) else {
+            throw ExtractorError.invalidURL
+        }
+        let tweetID = String(targetURL[idRange])
+        guard let apiURL = URL(string: "https://api.fxtwitter.com/status/\(tweetID)") else {
+            throw ExtractorError.invalidURL
+        }
+
+        var req = URLRequest(url: apiURL)
+        req.timeoutInterval = 15
+        req.setValue("IdaratAlMalafat/1.2", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw ExtractorError.serverReturnedError("تعذر قراءة منشور X مباشرة.")
+        }
+
+        let decoded = try JSONDecoder().decode(FxTwitterResponse.self, from: data)
+        let allMedia = decoded.tweet?.media?.all ?? decoded.tweet?.media?.photos ?? []
+        guard !allMedia.isEmpty else {
+            throw ExtractorError.serverReturnedError("لا يحتوي منشور X على صور أو فيديوهات.")
+        }
+
+        let baseTitle = sanitizeTitle(decoded.tweet?.text ?? "X_\(tweetID)")
+        var specs: [ResolvedDownloadSpec] = []
+        for (idx, m) in allMedia.enumerated() {
+            guard let mURL = m.url, !mURL.isEmpty else { continue }
+            let isVid = (m.type == "video" || m.type == "gif")
+            let kind: DetectedMediaKind = isVid ? .video : .image
+            let ext = isVid ? "mp4" : "jpg"
+            let suffix = allMedia.count > 1 ? "_\(idx + 1)" : ""
+            let res = (m.width != nil && m.height != nil) ? "\(m.width!)x\(m.height!)" : ext.uppercased()
+            specs.append(
+                ResolvedDownloadSpec(
+                    sourceURL: targetURL,
+                    directURL: mURL,
+                    serverFallbackURL: nil,
+                    title: "\(baseTitle)\(suffix)",
+                    filename: "\(baseTitle)\(suffix).\(ext)",
+                    platform: "X (Twitter)",
+                    detectedKind: kind,
+                    thumbnailURL: m.thumbnail_url ?? (kind == .image ? mURL : nil),
+                    resolution: res,
+                    expectedBytes: 0,
+                    httpHeaders: ["User-Agent": "Mozilla/5.0"]
+                )
+            )
+        }
+        return specs
     }
 
     private func normalizeRelativeTikWMURL(_ raw: String) -> String {
@@ -330,7 +473,7 @@ actor ExtractorClient {
         return "https://www.tikwm.com/\(raw)"
     }
 
-    // MARK: - Direct File Inspector (Rejects HTML Webpages)
+    // MARK: - Direct File Inspector (PDF, ZIP, MP4, JPG, PNG, MP3, etc.)
 
     func inspectDirectURL(
         url: URL,
@@ -361,7 +504,6 @@ actor ExtractorClient {
             suggestedFilename = http.suggestedFilename
         }
 
-        // Fallback ranged GET probe if server rejected HEAD (405/403) so HTML pages never sneak through!
         if !gotProbeResponse || mimeType.isEmpty {
             var rangeReq = URLRequest(url: url)
             rangeReq.httpMethod = "GET"
@@ -397,6 +539,7 @@ actor ExtractorClient {
         }
 
         let detectedExt = inferExtension(url: url, mimeType: mimeType, suggested: suggestedFilename, mediaType: mediaType)
+        let kind = classifyMediaKind(ext: detectedExt, mimeType: mimeType)
         let cleanTitle = sanitizeTitle(rawBaseName.removingPercentEncoding ?? rawBaseName)
         let finalFilename = "\(cleanTitle).\(detectedExt)"
 
@@ -407,21 +550,22 @@ actor ExtractorClient {
             title: cleanTitle,
             filename: finalFilename,
             platform: "مباشر (Direct)",
-            thumbnailURL: nil,
-            resolution: mediaType.isAudioOnly ? "صوت مباشر" : detectedExt.uppercased(),
+            detectedKind: kind,
+            thumbnailURL: kind == .image ? url.absoluteString : nil,
+            resolution: detectedExt.uppercased(),
             expectedBytes: contentLength,
             httpHeaders: headers
         )
     }
 
-    // MARK: - Hybrid FastAPI + yt-dlp Backend Client
+    // MARK: - Hybrid FastAPI + yt-dlp Universal Client
 
     func extractViaBackend(
         targetURL: String,
         backendBaseURL: String,
         mediaType: RequestedMediaType,
         quality: PreferredVideoQuality
-    ) async throws -> ResolvedDownloadSpec {
+    ) async throws -> [ResolvedDownloadSpec] {
         guard !backendBaseURL.isEmpty,
               let endpoint = URL(string: "\(backendBaseURL)/api/extract") else {
             throw ExtractorError.backendUnreachable("عنوان الخادم فارغ")
@@ -429,14 +573,14 @@ actor ExtractorClient {
 
         let reqBody = ExtractRequestPayload(
             url: targetURL,
-            media_type: mediaType.isAudioOnly ? "audio" : "video",
+            media_type: mediaType.isAudioOnly ? "audio" : "auto",
             audio_format: mediaType.preferredAudioExt,
             preferred_quality: quality.rawValue
         )
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = 30
+        request.timeoutInterval = 35
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(reqBody)
 
@@ -461,20 +605,41 @@ actor ExtractorClient {
         }
 
         let decoded = try JSONDecoder().decode(ExtractResponsePayload.self, from: data)
-        logger.info("[IDARAT-EXT] Backend extracted '\(decoded.title, privacy: .public)' direct=\(decoded.direct_url, privacy: .public)")
 
-        return ResolvedDownloadSpec(
-            sourceURL: targetURL,
-            directURL: decoded.direct_url,
-            serverFallbackURL: decoded.server_stream_url,
-            title: decoded.title,
-            filename: decoded.sanitized_filename,
-            platform: decoded.platform,
-            thumbnailURL: decoded.thumbnail,
-            resolution: decoded.resolution,
-            expectedBytes: decoded.filesize ?? 0,
-            httpHeaders: decoded.http_headers
-        )
+        if let multiItems = decoded.items, !multiItems.isEmpty {
+            return multiItems.map { sub in
+                ResolvedDownloadSpec(
+                    sourceURL: targetURL,
+                    directURL: sub.direct_url,
+                    serverFallbackURL: sub.server_stream_url ?? decoded.server_stream_url,
+                    title: sub.title,
+                    filename: sub.sanitized_filename,
+                    platform: decoded.platform,
+                    detectedKind: sub.media_type,
+                    thumbnailURL: sub.thumbnail ?? decoded.thumbnail,
+                    resolution: sub.resolution,
+                    expectedBytes: sub.filesize ?? 0,
+                    httpHeaders: sub.http_headers ?? decoded.http_headers
+                )
+            }
+        }
+
+        let fallbackKind = decoded.media_type ?? classifyMediaKind(ext: decoded.ext)
+        return [
+            ResolvedDownloadSpec(
+                sourceURL: targetURL,
+                directURL: decoded.direct_url,
+                serverFallbackURL: decoded.server_stream_url,
+                title: decoded.title,
+                filename: decoded.sanitized_filename,
+                platform: decoded.platform,
+                detectedKind: fallbackKind,
+                thumbnailURL: decoded.thumbnail,
+                resolution: decoded.resolution,
+                expectedBytes: decoded.filesize ?? 0,
+                httpHeaders: decoded.http_headers
+            )
+        ]
     }
 
     func checkHealth(backendBaseURL: String) async throws -> BackendHealthResponse {
@@ -510,12 +675,12 @@ actor ExtractorClient {
     private func inferExtension(url: URL, mimeType: String, suggested: String?, mediaType: RequestedMediaType) -> String {
         let urlExt = url.pathExtension.lowercased()
         if directFileExtensions.contains(urlExt) {
-            return urlExt
+            return urlExt == "jpeg" ? "jpg" : urlExt
         }
         if let suggested = suggested {
             let sExt = (suggested as NSString).pathExtension.lowercased()
             if directFileExtensions.contains(sExt) {
-                return sExt
+                return sExt == "jpeg" ? "jpg" : sExt
             }
         }
         if mimeType.contains("video/quicktime") { return "mov" }
@@ -525,7 +690,10 @@ actor ExtractorClient {
         if mimeType.contains("application/pdf") { return "pdf" }
         if mimeType.contains("application/zip") { return "zip" }
         if mimeType.contains("image/png") { return "png" }
-        if mimeType.contains("image/jpeg") { return "jpg" }
+        if mimeType.contains("image/webp") { return "webp" }
+        if mimeType.contains("image/gif") { return "gif" }
+        if mimeType.contains("image/heic") { return "heic" }
+        if mimeType.contains("image/") { return "jpg" }
         return mediaType.isAudioOnly ? mediaType.preferredAudioExt : "mp4"
     }
 

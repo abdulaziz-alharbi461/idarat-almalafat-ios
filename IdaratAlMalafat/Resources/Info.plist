@@ -56,9 +56,9 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>يُستخدم للاتصال بمحرك الاستخراج الشخصي (FastAPI + yt-dlp) على الشبكة المحلية في الوضع الهجين.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>يحتاج التطبيق إلى صلاحية الإضافة لألبوم الصور لحفظ مقاطع الفيديو المحمّلة في جهازك.</string>
+	<string>يحتاج التطبيق إلى صلاحية الإضافة لمكتبة الصور لحفظ الفيديوهات والصور المحمّلة في ألبوم «إدارة الملفات» على جهازك.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>يحتاج التطبيق إلى صلاحية الوصول لألبوم الصور لحفظ وتصدير مقاطع الفيديو والصور مباشرة في جهازك.</string>
+	<string>يحتاج التطبيق إلى صلاحية الوصول الكامل لمكتبة الصور لإنشاء ألبوم «إدارة الملفات» وحفظ مقاطع الفيديو والصور المحمّلة بداخله تلقائياً.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UIBackgroundModes</key>

@@ -1,6 +1,117 @@
 import Foundation
+import OSLog
 import Photos
 import UIKit
+
+/// Serializes custom Photos album creation & asset insertion so concurrent Carousel downloads
+/// never create duplicate albums and always place media into the single «إدارة الملفات» album.
+actor CustomPhotosAlbumSaver {
+    static let shared = CustomPhotosAlbumSaver()
+
+    private let logger = Logger(subsystem: "com.personal.idaratalmalafat", category: "PhotosAlbum")
+
+    func saveMedia(at fileURL: URL, toAlbumNamed albumTitle: String) async throws {
+        let category = FileCategory.detect(for: fileURL, isDirectory: false)
+        guard category == .video || category == .image else {
+            return
+        }
+
+        // Request full Read/Write authorization so we can locate or create the custom album «إدارة الملفات»
+        let rwStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        if rwStatus == .authorized || rwStatus == .limited {
+            let album = try await findOrCreateAlbum(named: albumTitle)
+            try await insertAsset(fileURL: fileURL, category: category, into: album)
+            logger.info("[IDARAT-PHOTOS] Saved '\(fileURL.lastPathComponent, privacy: .public)' into custom album '\(albumTitle, privacy: .public)'")
+            return
+        }
+
+        // Graceful fallback if user only granted Add-Only permission
+        let addStatus = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard addStatus == .authorized || addStatus == .limited else {
+            throw NSError(
+                domain: "PhotosExport",
+                code: 403,
+                userInfo: [NSLocalizedDescriptionKey: "لم يتم منح صلاحية الوصول إلى تطبيق الصور. فعّل إذن الصور من إعدادات الجهاز لحفظ الوسائط في ألبوم «\(albumTitle)»."]
+            )
+        }
+        try await insertAsset(fileURL: fileURL, category: category, into: nil)
+    }
+
+    private func findExistingAlbum(named title: String) -> PHAssetCollection? {
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "title = %@", title)
+        let result = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: options)
+        return result.firstObject
+    }
+
+    private func findOrCreateAlbum(named title: String) async throws -> PHAssetCollection? {
+        if let existing = findExistingAlbum(named: title) {
+            return existing
+        }
+
+        var createdIdentifier: String?
+        try await PHPhotoLibrary.shared().performChanges {
+            let createRequest = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+            createdIdentifier = createRequest.placeholderForCreatedAssetCollection.localIdentifier
+        }
+
+        if let id = createdIdentifier {
+            let fetched = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil)
+            if let album = fetched.firstObject {
+                return album
+            }
+        }
+        return findExistingAlbum(named: title)
+    }
+
+    private func insertAsset(fileURL: URL, category: FileCategory, into album: PHAssetCollection?) async throws {
+        // WebP images sometimes require UIImage rasterization before PhotoKit accepts them
+        let ext = fileURL.pathExtension.lowercased()
+        var tempNormalizedImageURL: URL?
+        if category == .image && ext == "webp",
+           let decodedImage = UIImage(contentsOfFile: fileURL.path),
+           let pngData = decodedImage.pngData() {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            try? pngData.write(to: tmp)
+            tempNormalizedImageURL = tmp
+        }
+        defer {
+            if let tmp = tempNormalizedImageURL {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        }
+
+        let sourceURL = tempNormalizedImageURL ?? fileURL
+
+        try await PHPhotoLibrary.shared().performChanges {
+            let assetRequest: PHAssetChangeRequest?
+            switch category {
+            case .video:
+                assetRequest = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: sourceURL)
+            case .image:
+                if let fromFile = PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: sourceURL) {
+                    assetRequest = fromFile
+                } else if let img = UIImage(contentsOfFile: sourceURL.path) {
+                    assetRequest = PHAssetChangeRequest.creationRequestForAsset(from: img)
+                } else {
+                    assetRequest = nil
+                }
+            default:
+                assetRequest = nil
+            }
+
+            guard let placeholder = assetRequest?.placeholderForCreatedAsset else {
+                return
+            }
+
+            if let targetAlbum = album,
+               let albumChangeRequest = PHAssetCollectionChangeRequest(for: targetAlbum) {
+                let assets: NSArray = [placeholder]
+                albumChangeRequest.addAssets(assets)
+            }
+        }
+    }
+}
 
 @MainActor
 final class FileStorageManager: ObservableObject {
@@ -18,15 +129,19 @@ final class FileStorageManager: ObservableObject {
     }
 
     var downloadsDirectory: URL {
-        let dir = rootDirectory.appendingPathComponent("التنزيلات", isDirectory: true)
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        return dir
+        ensureSubfolder(named: "التنزيلات")
     }
 
     var audioDirectory: URL {
-        let dir = rootDirectory.appendingPathComponent("الصوتيات", isDirectory: true)
+        ensureSubfolder(named: "الصوتيات")
+    }
+
+    var documentsDirectory: URL {
+        ensureSubfolder(named: "المستندات")
+    }
+
+    private func ensureSubfolder(named name: String) -> URL {
+        let dir = rootDirectory.appendingPathComponent(name, isDirectory: true)
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -34,16 +149,24 @@ final class FileStorageManager: ObservableObject {
     }
 
     private func bootstrapStarterFoldersIfNeeded() {
-        let starterNames = ["التنزيلات", "الصوتيات", "المفضلة", "خزنة خاصة"]
-        let initializedKey = "did_bootstrap_starter_folders_v1"
+        let starterNames = ["التنزيلات", "الصوتيات", "المستندات", "المفضلة", "خزنة خاصة"]
+        let initializedKey = "did_bootstrap_starter_folders_v2"
         guard !UserDefaults.standard.bool(forKey: initializedKey) else { return }
         for folder in starterNames {
-            let folderURL = rootDirectory.appendingPathComponent(folder, isDirectory: true)
-            if !fm.fileExists(atPath: folderURL.path) {
-                try? fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
-            }
+            _ = ensureSubfolder(named: folder)
         }
         UserDefaults.standard.set(true, forKey: initializedKey)
+    }
+
+    func targetFolder(for kind: DetectedMediaKind, fileURLHint: String, useSubfolders: Bool) -> URL {
+        switch kind {
+        case .audio:
+            return audioDirectory
+        case .document:
+            return documentsDirectory
+        case .video, .image:
+            return useSubfolders ? downloadsDirectory : rootDirectory
+        }
     }
 
     func notifyChanged() {
@@ -102,7 +225,6 @@ final class FileStorageManager: ObservableObject {
         }
 
         items.sort { lhs, rhs in
-            // Keep folders grouped cleanly on top
             if lhs.isDirectory != rhs.isDirectory {
                 return lhs.isDirectory && !rhs.isDirectory
             }
@@ -239,29 +361,10 @@ final class FileStorageManager: ObservableObject {
         return total
     }
 
-    // MARK: - Save to Photos Library
+    // MARK: - Save to Custom Photos Album «إدارة الملفات»
 
-    func saveMediaToPhotosLibrary(fileURL: URL) async throws {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else {
-            throw NSError(
-                domain: "PhotosExport",
-                code: 403,
-                userInfo: [NSLocalizedDescriptionKey: "لم يتم منح صلاحية الإضافة إلى ألبوم الصور من الإعدادات."]
-            )
-        }
-
-        let category = FileCategory.detect(for: fileURL, isDirectory: false)
-        try await PHPhotoLibrary.shared().performChanges {
-            switch category {
-            case .video:
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
-            case .image:
-                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
-            default:
-                break
-            }
-        }
+    func saveMediaToPhotosLibrary(fileURL: URL, albumTitle: String = AppSettings.customPhotosAlbumName) async throws {
+        try await CustomPhotosAlbumSaver.shared.saveMedia(at: fileURL, toAlbumNamed: albumTitle)
     }
 
     func sanitizeName(_ raw: String) -> String {

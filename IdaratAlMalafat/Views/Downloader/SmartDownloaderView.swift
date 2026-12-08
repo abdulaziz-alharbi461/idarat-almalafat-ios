@@ -110,10 +110,10 @@ struct SmartDownloaderView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("التنزيل الذكي بدون علامة مائية")
+                Text("التنزيل الشامل لكل المنصات والملفات")
                     .font(.headline.bold())
                     .foregroundStyle(.white)
-                Text("TikTok • Instagram • X • YouTube • روابط مباشرة")
+                Text("YouTube • Instagram • TikTok • X • Snapchat • Pinterest • PDF/ZIP")
                     .font(.caption)
                     .foregroundStyle(CrimsonTheme.metallicSilver)
             }
@@ -413,29 +413,38 @@ struct SmartDownloaderView: View {
                     if let rel = item.savedRelativePath {
                         let fileURL = storageManager.resolveRelativePath(rel)
                         if FileManager.default.fileExists(atPath: fileURL.path) {
-                            Button {
-                                playerManager.playFile(url: fileURL)
-                            } label: {
-                                Label("تشغيل", systemImage: "play.circle.fill")
-                                    .font(.caption.bold())
-                            }
-                            .tint(CrimsonTheme.crimsonGlow)
-
-                            if FileCategory.detect(for: fileURL, isDirectory: false) == .video {
+                            let category = FileCategory.detect(for: fileURL, isDirectory: false)
+                            if category == .video || category == .audio {
                                 Button {
-                                    Task {
-                                        do {
-                                            try await storageManager.saveMediaToPhotosLibrary(fileURL: fileURL)
-                                            showToast("تم حفظ الفيديو في ألبوم الصور بنجاح")
-                                        } catch {
-                                            showToast(error.localizedDescription)
-                                        }
-                                    }
+                                    playerManager.playFile(url: fileURL)
                                 } label: {
-                                    Label("حفظ للألبوم", systemImage: "photo.badge.arrow.down")
+                                    Label("تشغيل", systemImage: "play.circle.fill")
                                         .font(.caption.bold())
                                 }
-                                .tint(CrimsonTheme.metallicSilver)
+                                .tint(CrimsonTheme.crimsonGlow)
+                            }
+
+                            if category == .video || category == .image {
+                                if item.savedToPhotosAlbum {
+                                    Label("في ألبوم إدارة الملفات", systemImage: "checkmark.seal.fill")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(CrimsonTheme.successGreen)
+                                } else {
+                                    Button {
+                                        Task {
+                                            do {
+                                                try await storageManager.saveMediaToPhotosLibrary(fileURL: fileURL)
+                                                showToast("تم الحفظ في ألبوم «إدارة الملفات» بالصور")
+                                            } catch {
+                                                showToast(error.localizedDescription)
+                                            }
+                                        }
+                                    } label: {
+                                        Label("حفظ للألبوم", systemImage: "photo.badge.arrow.down")
+                                            .font(.caption.bold())
+                                    }
+                                    .tint(CrimsonTheme.metallicSilver)
+                                }
                             }
 
                             ShareLink(item: fileURL) {
@@ -489,10 +498,21 @@ struct SmartDownloaderView: View {
     }
 
     private func fallbackThumb(_ item: DownloadItem) -> some View {
-        ZStack {
+        let icon: String = {
+            if item.mediaType.isAudioOnly || item.detectedKind == .audio {
+                return "waveform.circle.fill"
+            }
+            switch item.detectedKind {
+            case .image: return "photo.stack.fill"
+            case .document: return "doc.richtext.fill"
+            case .audio: return "waveform.circle.fill"
+            case .video: return "film.stack.fill"
+            }
+        }()
+        return ZStack {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(CrimsonTheme.elevatedSurface)
-            Image(systemName: item.mediaType.isAudioOnly ? "waveform.circle.fill" : "film.stack.fill")
+            Image(systemName: icon)
                 .font(.title2)
                 .foregroundStyle(CrimsonTheme.crimsonGlow)
         }

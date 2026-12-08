@@ -19,14 +19,11 @@ final class DownloadManager: NSObject, ObservableObject {
     private var speedSamples: [UUID: (timestamp: TimeInterval, bytes: Int64)] = [:]
     private let persistenceURL: URL
 
-    /// Fast, responsive in-process URLSession that does NOT freeze indefinitely in nsurlsessiond
-    /// when a local host is unreachable (`waitsForConnectivity = false`) and preserves custom
-    /// `Cookie` headers verbatim (`httpShouldSetCookies = false`).
     private lazy var downloadSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 900
+        config.timeoutIntervalForRequest = 40
+        config.timeoutIntervalForResource = 1200
         config.allowsCellularAccess = true
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -65,7 +62,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Enqueue Download
+    // MARK: - Enqueue Download (Single & Multi-Item Carousels)
 
     func startSmartDownload(
         rawURL: String,
@@ -81,7 +78,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
 
-        logger.info("[IDARAT-DL] Starting smart download for: \(trimmed, privacy: .public)")
+        logger.info("[IDARAT-DL] Starting universal download for: \(trimmed, privacy: .public)")
 
         let placeholder = DownloadItem(
             sourceURL: trimmed,
@@ -90,6 +87,7 @@ final class DownloadManager: NSObject, ObservableObject {
             filename: "media.mp4",
             platform: forceDirect ? "المتصفح الداخلي" : settings.engineMode.arabicTitle,
             mediaType: mediaType,
+            detectedKind: mediaType.isAudioOnly ? .audio : .video,
             status: .preparing
         )
         items.insert(placeholder, at: 0)
@@ -98,7 +96,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let effectiveMode: DownloadEngineMode = forceDirect ? .direct : settings.engineMode
 
         do {
-            let resolved = try await ExtractorClient.shared.resolve(
+            let resolvedSpecs = try await ExtractorClient.shared.resolveAll(
                 rawURL: trimmed,
                 mode: effectiveMode,
                 backendBaseURL: settings.normalizedBackendURL,
@@ -108,8 +106,12 @@ final class DownloadManager: NSObject, ObservableObject {
                 customHeaders: customHeaders
             )
 
-            // If auto-discovery resolved via an alternate LAN/Hotspot IP (e.g. 172.20.10.11:8090), sync setting!
-            if let resolvedURLObj = URL(string: resolved.directURL),
+            guard let firstSpec = resolvedSpecs.first else {
+                markFailed(id: placeholder.id, message: "لم يتم العثور على ملفات قابلة للتحميل.")
+                return
+            }
+
+            if let resolvedURLObj = URL(string: firstSpec.directURL),
                let host = resolvedURLObj.host,
                let port = resolvedURLObj.port,
                (host == "192.168.8.30" || host == "172.20.10.11"),
@@ -120,21 +122,31 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
             }
 
-            guard let index = items.firstIndex(where: { $0.id == placeholder.id }) else { return }
-            items[index].resolvedURL = resolved.directURL
-            items[index].serverFallbackURL = settings.useServerFallback ? resolved.serverFallbackURL : nil
-            items[index].title = resolved.title
-            items[index].filename = resolved.filename
-            items[index].platform = resolved.platform
-            items[index].thumbnailURL = resolved.thumbnailURL
-            items[index].resolution = resolved.resolution
-            items[index].totalBytes = resolved.expectedBytes
-            items[index].httpHeaders = resolved.httpHeaders
-            items[index].status = .downloading
-            persistItems()
+            // Update placeholder with the first resolved item
+            if let index = items.firstIndex(where: { $0.id == placeholder.id }) {
+                applySpec(firstSpec, to: &items[index], settings: settings)
+                launchDownloadTask(for: items[index])
+            }
 
-            logger.info("[IDARAT-DL] Resolved '\(resolved.title, privacy: .public)' -> \(resolved.directURL, privacy: .public) expectedBytes=\(resolved.expectedBytes)")
-            launchDownloadTask(for: items[index])
+            // If this post is a multi-item Carousel (e.g. Instagram / X / TikTok slideshow), enqueue all remaining items!
+            if resolvedSpecs.count > 1 {
+                for extraSpec in resolvedSpecs.dropFirst().reversed() {
+                    var extraItem = DownloadItem(
+                        sourceURL: trimmed,
+                        resolvedURL: extraSpec.directURL,
+                        title: extraSpec.title,
+                        filename: extraSpec.filename,
+                        platform: extraSpec.platform,
+                        mediaType: mediaType,
+                        detectedKind: extraSpec.detectedKind,
+                        status: .downloading
+                    )
+                    applySpec(extraSpec, to: &extraItem, settings: settings)
+                    items.insert(extraItem, at: 0)
+                    launchDownloadTask(for: extraItem)
+                }
+            }
+            persistItems()
         } catch {
             logger.error("[IDARAT-DL] Resolve failed: \(error.localizedDescription, privacy: .public)")
             if let index = items.firstIndex(where: { $0.id == placeholder.id }) {
@@ -144,6 +156,20 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             bannerMessage = error.localizedDescription
         }
+    }
+
+    private func applySpec(_ spec: ResolvedDownloadSpec, to item: inout DownloadItem, settings: AppSettings) {
+        item.resolvedURL = spec.directURL
+        item.serverFallbackURL = settings.useServerFallback ? spec.serverFallbackURL : nil
+        item.title = spec.title
+        item.filename = spec.filename
+        item.platform = spec.platform
+        item.detectedKind = spec.detectedKind
+        item.thumbnailURL = spec.thumbnailURL
+        item.resolution = spec.resolution
+        item.totalBytes = spec.expectedBytes
+        item.httpHeaders = spec.httpHeaders
+        item.status = .downloading
     }
 
     private func launchDownloadTask(for item: DownloadItem, overrideURL: String? = nil) {
@@ -156,7 +182,7 @@ final class DownloadManager: NSObject, ObservableObject {
         beginOSBackgroundKeepAlive(for: item.id)
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
+        request.timeoutInterval = 60
         if overrideURL == nil {
             for (header, value) in item.httpHeaders {
                 request.setValue(value, forHTTPHeaderField: header)
@@ -167,7 +193,7 @@ final class DownloadManager: NSObject, ObservableObject {
         task.taskDescription = item.id.uuidString
         activeTasks[item.id] = task
         speedSamples[item.id] = (Date().timeIntervalSinceReferenceDate, 0)
-        logger.info("[IDARAT-DL] Launched URLSessionDownloadTask id=\(item.id.uuidString, privacy: .public) url=\(targetString, privacy: .public)")
+        logger.info("[IDARAT-DL] Launched URLSessionDownloadTask id=\(item.id.uuidString, privacy: .public) kind=\(item.detectedKind.rawValue, privacy: .public)")
         task.resume()
     }
 
@@ -346,7 +372,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
             return
         }
 
-        // Synchronously stage temporary file BEFORE URLSession deletes `location`
         let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("idarat_staging", isDirectory: true)
         try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         let stagedURL = stagingDir.appendingPathComponent(UUID().uuidString + ".tmp")
@@ -416,13 +441,13 @@ extension DownloadManager: URLSessionDownloadDelegate {
             return
         }
 
-        // Last-resort on-device TikTok fallback if primary & server fallback both failed
         if items[idx].platform == "TikTok",
            !items[idx].resolvedURL.contains("tikwm"),
-           let onDevice = try? await ExtractorClient.shared.extractTikTokOnDevice(
+           let onDeviceSpecs = try? await ExtractorClient.shared.extractTikTokOnDevice(
                targetURL: items[idx].sourceURL,
                mediaType: items[idx].mediaType
-           ) {
+           ),
+           let onDevice = onDeviceSpecs.first {
             logger.info("[IDARAT-DL] Retrying TikTok via on-device direct stream")
             items[idx].didTryServerFallback = true
             items[idx].resolvedURL = onDevice.directURL
@@ -451,7 +476,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
 
         activeTasks.removeValue(forKey: itemID)
 
-        // Guard against saving HTML webpages or empty 0-byte responses as .mp4!
         let stagedSize = (try? stagedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         if stagedSize == 0 {
             try? FileManager.default.removeItem(at: stagedURL)
@@ -468,17 +492,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
             let expectedExt = (items[idx].filename as NSString).pathExtension.lowercased()
             if expectedExt != "html" && (mimeType.contains("text/html") || prefixStr.hasPrefix("<!doctype html") || prefixStr.hasPrefix("<html")) {
                 try? FileManager.default.removeItem(at: stagedURL)
-                await attemptFallbackOrFail(itemID: itemID, reason: "أعاد المصدر صفحة HTML بدلاً من ملف الفيديو.")
+                await attemptFallbackOrFail(itemID: itemID, reason: "أعاد المصدر صفحة HTML بدلاً من الملف المطلوب.")
                 return
             }
         }
 
         let storage = FileStorageManager.shared
+        let settings = AppSettings.shared
         let item = items[idx]
-
-        let targetFolder: URL = item.mediaType.isAudioOnly
-            ? storage.audioDirectory
-            : (AppSettings.shared.saveToDownloadsSubfolder ? storage.downloadsDirectory : storage.rootDirectory)
 
         var desiredName = item.filename
         if let suggested = suggestedName,
@@ -488,6 +509,27 @@ extension DownloadManager: URLSessionDownloadDelegate {
            !suggested.lowercased().hasSuffix(".html") {
             desiredName = storage.sanitizeName(suggested)
         }
+
+        // Refine detected kind from final file extension + HTTP Content-Type
+        let finalExt = (desiredName as NSString).pathExtension.lowercased()
+        let effectiveKind: DetectedMediaKind
+        if item.mediaType.isAudioOnly {
+            effectiveKind = .audio
+        } else if !finalExt.isEmpty {
+            effectiveKind = ExtractorClient.shared.classifyMediaKind(ext: finalExt, mimeType: mimeType)
+        } else {
+            effectiveKind = item.detectedKind
+        }
+
+        // Route into categorized folder:
+        // - Audio (MP3/M4A) -> الصوتيات
+        // - Documents/Archives (PDF/ZIP/...) -> المستندات
+        // - Video & Images -> التنزيلات (+ auto-save to «إدارة الملفات» album in iOS Photos!)
+        let targetFolder = storage.targetFolder(
+            for: effectiveKind,
+            fileURLHint: desiredName,
+            useSubfolders: settings.saveToDownloadsSubfolder
+        )
 
         let destinationURL = storage.uniqueDestinationURL(for: targetFolder.appendingPathComponent(desiredName))
 
@@ -504,18 +546,42 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 }
             }
 
+            let finalCategory = FileCategory.detect(for: finalSavedURL, isDirectory: false)
+            var didSaveToPhotos = false
+
+            // Automatic save into custom Photos album «إدارة الملفات» for Videos and Images!
+            if settings.autoSaveToPhotosAlbum && (finalCategory == .video || finalCategory == .image) {
+                do {
+                    try await storage.saveMediaToPhotosLibrary(
+                        fileURL: finalSavedURL,
+                        albumTitle: AppSettings.customPhotosAlbumName
+                    )
+                    didSaveToPhotos = true
+                } catch {
+                    logger.warning("[IDARAT-DL] Auto-save to Photos album skipped/failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
             let fileSize = (try? finalSavedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? stagedSize
-            items[idx].filename = finalSavedURL.lastPathComponent
-            items[idx].downloadedBytes = fileSize
-            items[idx].totalBytes = max(items[idx].totalBytes, fileSize)
-            items[idx].progress = 1.0
-            items[idx].speedBytesPerSec = 0
-            items[idx].status = .completed
-            items[idx].savedRelativePath = storage.relativePathFromRoot(finalSavedURL)
+            guard let finalIdx = items.firstIndex(where: { $0.id == itemID }) else { return }
+            items[finalIdx].filename = finalSavedURL.lastPathComponent
+            items[finalIdx].detectedKind = effectiveKind
+            items[finalIdx].downloadedBytes = fileSize
+            items[finalIdx].totalBytes = max(items[finalIdx].totalBytes, fileSize)
+            items[finalIdx].progress = 1.0
+            items[finalIdx].speedBytesPerSec = 0
+            items[finalIdx].status = .completed
+            items[finalIdx].savedRelativePath = storage.relativePathFromRoot(finalSavedURL)
+            items[finalIdx].savedToPhotosAlbum = didSaveToPhotos
             persistItems()
             storage.notifyChanged()
-            bannerMessage = "تم حفظ «\(finalSavedURL.lastPathComponent)» بنجاح"
-            logger.info("[IDARAT-DL] Completed saved=\(finalSavedURL.lastPathComponent, privacy: .public) bytes=\(fileSize)")
+
+            if didSaveToPhotos {
+                bannerMessage = "تم الحفظ تلقائياً في ألبوم «\(AppSettings.customPhotosAlbumName)» بالصور"
+            } else {
+                bannerMessage = "تم حفظ «\(finalSavedURL.lastPathComponent)» في \(targetFolder.lastPathComponent)"
+            }
+            logger.info("[IDARAT-DL] Completed saved=\(finalSavedURL.lastPathComponent, privacy: .public) bytes=\(fileSize) photosAlbum=\(didSaveToPhotos)")
         } catch {
             try? FileManager.default.removeItem(at: stagedURL)
             markFailed(id: itemID, message: "فشل حفظ الملف النهائي: \(error.localizedDescription)")

@@ -18,10 +18,30 @@ enum DownloadEngineMode: String, CaseIterable, Codable, Identifiable {
     var arabicSubtitle: String {
         switch self {
         case .hybrid:
-            return "يتصل بخادمك الشخصي لاستخراج مقاطع TikTok و Instagram و X و YouTube بدون علامة مائية وبأعلى دقة."
+            return "يدعم جميع المنصات (YouTube, Instagram, TikTok, X, Facebook, Snapchat, Pinterest) والملفات المباشرة بأعلى دقة."
         case .direct:
-            return "يحمل روابط الفيديو والملفات المباشرة (MP4, MOV, MP3, M4A, PDF, ZIP) ومقاطع المتصفح الداخلي دون الحاجة لخادم."
+            return "يحمل روابط الفيديو والصور والمستندات المباشرة ومقاطع TikTok والمتصفح الداخلي دون الحاجة لخادم."
         }
+    }
+}
+
+enum DetectedMediaKind: String, Codable, Equatable {
+    case video = "video"
+    case image = "image"
+    case audio = "audio"
+    case document = "document"
+
+    var arabicBadge: String {
+        switch self {
+        case .video: return "فيديو"
+        case .image: return "صورة"
+        case .audio: return "صوت"
+        case .document: return "مستند"
+        }
+    }
+
+    var supportsPhotosAlbum: Bool {
+        self == .video || self == .image
     }
 }
 
@@ -34,7 +54,7 @@ enum RequestedMediaType: String, CaseIterable, Codable, Identifiable {
 
     var title: String {
         switch self {
-        case .videoMP4: return "فيديو (MP4)"
+        case .videoMP4: return "تلقائي / فيديو"
         case .audioM4A: return "صوت (M4A)"
         case .audioMP3: return "صوت (MP3)"
         }
@@ -42,7 +62,7 @@ enum RequestedMediaType: String, CaseIterable, Codable, Identifiable {
 
     var iconName: String {
         switch self {
-        case .videoMP4: return "film.fill"
+        case .videoMP4: return "sparkles.rectangle.stack.fill"
         case .audioM4A, .audioMP3: return "waveform"
         }
     }
@@ -94,12 +114,26 @@ struct ExtractedFormatOption: Codable, Identifiable, Equatable {
     let direct_url: String?
 }
 
+struct ExtractedServerMediaItem: Codable, Equatable {
+    let title: String
+    let sanitized_filename: String
+    let media_type: DetectedMediaKind
+    let ext: String
+    let resolution: String
+    let filesize: Int64?
+    let thumbnail: String?
+    let direct_url: String
+    let server_stream_url: String?
+    let http_headers: [String: String]?
+}
+
 struct ExtractResponsePayload: Codable, Equatable {
     let success: Bool
     let title: String
     let sanitized_filename: String
     let uploader: String?
     let platform: String
+    let media_type: DetectedMediaKind?
     let duration: Double?
     let thumbnail: String?
     let resolution: String
@@ -109,7 +143,8 @@ struct ExtractResponsePayload: Codable, Equatable {
     let direct_url: String
     let server_stream_url: String
     let http_headers: [String: String]
-    let formats: [ExtractedFormatOption]
+    let formats: [ExtractedFormatOption]?
+    let items: [ExtractedServerMediaItem]?
 }
 
 struct BackendHealthResponse: Codable {

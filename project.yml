@@ -15,8 +15,8 @@ settings:
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "3"
 
 targets:
   IdaratAlMalafat:
@@ -63,8 +63,8 @@ targets:
           - com.personal.idaratalmalafat.refresh
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSPhotoLibraryUsageDescription: "يحتاج التطبيق إلى صلاحية الوصول لألبوم الصور لحفظ وتصدير مقاطع الفيديو والصور مباشرة في جهازك."
-        NSPhotoLibraryAddUsageDescription: "يحتاج التطبيق إلى صلاحية الإضافة لألبوم الصور لحفظ مقاطع الفيديو المحمّلة في جهازك."
+        NSPhotoLibraryUsageDescription: "يحتاج التطبيق إلى صلاحية الوصول الكامل لمكتبة الصور لإنشاء ألبوم «إدارة الملفات» وحفظ مقاطع الفيديو والصور المحمّلة بداخله تلقائياً."
+        NSPhotoLibraryAddUsageDescription: "يحتاج التطبيق إلى صلاحية الإضافة لمكتبة الصور لحفظ الفيديوهات والصور المحمّلة في ألبوم «إدارة الملفات» على جهازك."
         NSFaceIDUsageDescription: "يُستخدم Face ID لقفل التطبيق وحماية المجلدات الخاصة بك."
         NSLocalNetworkUsageDescription: "يُستخدم للاتصال بمحرك الاستخراج الشخصي (FastAPI + yt-dlp) على الشبكة المحلية في الوضع الهجين."
         NSAppTransportSecurity:

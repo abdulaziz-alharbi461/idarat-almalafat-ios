@@ -291,13 +291,13 @@ struct FileBrowserView: View {
                 Task {
                     do {
                         try await storage.saveMediaToPhotosLibrary(fileURL: item.url)
-                        showBanner("تم الحفظ في ألبوم الصور بنجاح")
+                        showBanner("تم الحفظ في ألبوم «إدارة الملفات» بالصور")
                     } catch {
                         showBanner(error.localizedDescription)
                     }
                 }
             } label: {
-                Label("حفظ في ألبوم الصور", systemImage: "photo.on.rectangle.angled")
+                Label("حفظ في ألبوم «إدارة الملفات»", systemImage: "photo.on.rectangle.angled")
             }
         }
 
