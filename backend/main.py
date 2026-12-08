@@ -887,6 +887,17 @@ def update_ytdlp() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"تعذر تحديث yt-dlp: {exc}") from exc
 
 
+def resolve_public_base_url(request: Request) -> str:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    forwarded_host = (
+        request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        or request.headers.get("host", "").strip()
+    )
+    if forwarded_proto and forwarded_host:
+        return f"{forwarded_proto}://{forwarded_host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
 @app.post("/api/extract", response_model=ExtractResponse)
 def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
     target_url = payload.url.strip()
@@ -900,7 +911,7 @@ def extract_media(payload: ExtractRequest, request: Request) -> ExtractResponse:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط صالح يبدأ بـ http أو https.")
 
     prune_stream_cache()
-    base_url = str(request.base_url).rstrip("/")
+    base_url = resolve_public_base_url(request)
     parsed_host = (urlparse(target_url).hostname or "").lower()
     url_ext = Path(unquote(urlparse(target_url).path)).suffix.lower().lstrip(".")
 

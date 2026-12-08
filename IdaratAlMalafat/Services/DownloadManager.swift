@@ -43,22 +43,28 @@ final class DownloadManager: NSObject, ObservableObject {
     // MARK: - Automation & Shortcut Trigger
 
     func checkPendingAutomationDownload(settings: AppSettings) {
+        settings.syncExternalBackendConfigIfPresent()
         let triggerFile = FileStorageManager.shared.rootDirectory.appendingPathComponent(".autostart_download.txt")
         guard FileManager.default.fileExists(atPath: triggerFile.path),
               let content = try? String(contentsOf: triggerFile, encoding: .utf8) else {
             return
         }
         try? FileManager.default.removeItem(at: triggerFile)
-        let target = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else { return }
-        logger.info("[IDARAT-DL] Autostart trigger detected for URL: \(target, privacy: .public)")
+        let urls = content
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !urls.isEmpty else { return }
         Task {
-            await startSmartDownload(
-                rawURL: target,
-                mediaType: .videoMP4,
-                quality: settings.preferredQuality,
-                settings: settings
-            )
+            for target in urls {
+                logger.info("[IDARAT-DL] Autostart trigger detected for URL: \(target, privacy: .public)")
+                await startSmartDownload(
+                    rawURL: target,
+                    mediaType: .videoMP4,
+                    quality: settings.preferredQuality,
+                    settings: settings
+                )
+            }
         }
     }
 
@@ -113,12 +119,17 @@ final class DownloadManager: NSObject, ObservableObject {
 
             if let resolvedURLObj = URL(string: firstSpec.directURL),
                let host = resolvedURLObj.host,
-               let port = resolvedURLObj.port,
-               (host == "192.168.8.30" || host == "172.20.10.11"),
                let scheme = resolvedURLObj.scheme {
-                let discoveredBase = "\(scheme)://\(host):\(port)"
-                if settings.normalizedBackendURL != discoveredBase {
-                    settings.backendBaseURL = discoveredBase
+                if host.hasSuffix(".trycloudflare.com") {
+                    let discoveredTunnel = "\(scheme)://\(host)"
+                    if settings.normalizedBackendURL != discoveredTunnel {
+                        settings.backendBaseURL = discoveredTunnel
+                    }
+                } else if let port = resolvedURLObj.port, (host == "192.168.8.30" || host == "172.20.10.11") {
+                    let discoveredBase = "\(scheme)://\(host):\(port)"
+                    if settings.normalizedBackendURL != discoveredBase {
+                        settings.backendBaseURL = discoveredBase
+                    }
                 }
             }
 

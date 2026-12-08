@@ -209,8 +209,17 @@ struct SettingsView: View {
         healthStatusText = nil
         Task {
             do {
-                let res = try await ExtractorClient.shared.checkHealth(backendBaseURL: settings.normalizedBackendURL)
-                healthStatusText = "✅ متصل بنجاح • إصدار yt-dlp: \(res.yt_dlp_version) • FFmpeg: \(res.ffmpeg_installed ? "متوفر" : "غير مثبت")"
+                let targetBase: String
+                if let discovered = await ExtractorClient.shared.findReachableBackend(candidates: settings.candidateBackendURLs) {
+                    targetBase = discovered
+                    if settings.normalizedBackendURL != discovered {
+                        settings.backendBaseURL = discovered
+                    }
+                } else {
+                    targetBase = settings.normalizedBackendURL
+                }
+                let res = try await ExtractorClient.shared.checkHealth(backendBaseURL: targetBase)
+                healthStatusText = "✅ متصل بنجاح (\(targetBase)) • إصدار yt-dlp: \(res.yt_dlp_version) • FFmpeg: \(res.ffmpeg_installed ? "متوفر" : "غير مثبت")"
             } catch {
                 healthStatusText = "❌ \(error.localizedDescription)"
             }

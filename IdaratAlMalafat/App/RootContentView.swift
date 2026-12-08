@@ -82,17 +82,22 @@ struct RootContentView: View {
         }
         .onOpenURL { incomingURL in
             guard incomingURL.scheme?.lowercased() == "idaratalmalafat" else { return }
-            if let comps = URLComponents(url: incomingURL, resolvingAgainstBaseURL: false),
-               let target = comps.queryItems?.first(where: { $0.name == "url" })?.value,
-               !target.isEmpty {
-                selectedTab = .downloader
-                Task {
-                    await downloadManager.startSmartDownload(
-                        rawURL: target,
-                        mediaType: .videoMP4,
-                        quality: settings.preferredQuality,
-                        settings: settings
-                    )
+            if let comps = URLComponents(url: incomingURL, resolvingAgainstBaseURL: false) {
+                if let newBackend = comps.queryItems?.first(where: { $0.name == "backend" })?.value,
+                   !newBackend.isEmpty {
+                    settings.backendBaseURL = AppSettings.normalizeBaseURL(newBackend)
+                }
+                if let target = comps.queryItems?.first(where: { $0.name == "url" })?.value,
+                   !target.isEmpty {
+                    selectedTab = .downloader
+                    Task {
+                        await downloadManager.startSmartDownload(
+                            rawURL: target,
+                            mediaType: .videoMP4,
+                            quality: settings.preferredQuality,
+                            settings: settings
+                        )
+                    }
                 }
             }
         }

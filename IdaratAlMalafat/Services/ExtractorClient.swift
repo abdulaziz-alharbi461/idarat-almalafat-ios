@@ -266,34 +266,67 @@ actor ExtractorClient {
         throw ExtractorError.backendUnreachable("لم يستجب الخادم على \(backendBaseURL)")
     }
 
-    // MARK: - Fast Parallel Backend Discovery
+    // MARK: - Fast Parallel Backend Discovery (LAN + USB + Automatic Cloudflare HTTPS Tunnel)
+
+    private struct CloudTunnelEndpointPayload: Decodable {
+        let tunnel_url: String?
+    }
+
+    private func fetchPublishedCloudTunnelURL() async -> String? {
+        let ts = Int(Date().timeIntervalSince1970)
+        guard let url = URL(string: "\(AppSettings.cloudTunnelDiscoveryURL)?t=\(ts)") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.5
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(CloudTunnelEndpointPayload.self, from: data),
+              let tunnel = decoded.tunnel_url else {
+            return nil
+        }
+        let norm = AppSettings.normalizeBaseURL(tunnel)
+        return norm.isEmpty ? nil : norm
+    }
 
     func findReachableBackend(candidates: [String]) async -> String? {
         let valid = candidates.map { AppSettings.normalizeBaseURL($0) }.filter { !$0.isEmpty }
-        guard !valid.isEmpty else { return nil }
 
         if let first = valid.first, await probeSingleBackend(first, timeout: 2.5) {
             return first
         }
 
         let remaining = Array(valid.dropFirst())
-        guard !remaining.isEmpty else { return nil }
-
-        return await withTaskGroup(of: String?.self) { group in
-            for base in remaining {
-                group.addTask {
-                    let ok = await self.probeSingleBackend(base, timeout: 2.5)
-                    return ok ? base : nil
+        if !remaining.isEmpty {
+            let lanWinner: String? = await withTaskGroup(of: String?.self) { group in
+                for base in remaining {
+                    group.addTask {
+                        let ok = await self.probeSingleBackend(base, timeout: 2.0)
+                        return ok ? base : nil
+                    }
                 }
-            }
-            for await result in group {
-                if let winner = result {
-                    group.cancelAll()
-                    return winner
+                for await result in group {
+                    if let winner = result {
+                        group.cancelAll()
+                        return winner
+                    }
                 }
+                return nil
             }
-            return nil
+            if let lanWinner {
+                return lanWinner
+            }
         }
+
+        // Automatic fallback to published Cloudflare HTTPS Tunnel (bypasses iOS Local Network block & works over 5G!)
+        if let cloudURL = await fetchPublishedCloudTunnelURL(),
+           await probeSingleBackend(cloudURL, timeout: 4.0) {
+            logger.info("[IDARAT-EXT] Connected via published Cloudflare HTTPS Tunnel: \(cloudURL, privacy: .public)")
+            return cloudURL
+        }
+        return nil
     }
 
     private func probeSingleBackend(_ baseURL: String, timeout: TimeInterval) async -> Bool {

@@ -7,6 +7,7 @@ final class AppSettings: ObservableObject {
 
     nonisolated static let defaultBackendURL = "http://192.168.8.30:8090"
     nonisolated static let customPhotosAlbumName = "إدارة الملفات"
+    nonisolated static let cloudTunnelDiscoveryURL = "https://raw.githubusercontent.com/abdulaziz-alharbi461/idarat-almalafat-ios/tunnel-config/endpoint.json"
 
     @AppStorage("engine_mode") var engineModeRaw: String = DownloadEngineMode.hybrid.rawValue
     @AppStorage("backend_base_url") var backendBaseURL: String = AppSettings.defaultBackendURL
@@ -26,6 +27,20 @@ final class AppSettings: ObservableObject {
         let current = backendBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if legacyDefaults.contains(current) {
             backendBaseURL = Self.defaultBackendURL
+        }
+        syncExternalBackendConfigIfPresent()
+    }
+
+    func syncExternalBackendConfigIfPresent() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let configFile = docs.appendingPathComponent(".backend_url.txt")
+        guard FileManager.default.fileExists(atPath: configFile.path),
+              let raw = try? String(contentsOf: configFile, encoding: .utf8) else {
+            return
+        }
+        let cleaned = Self.normalizeBaseURL(raw)
+        if !cleaned.isEmpty && cleaned != normalizedBackendURL {
+            backendBaseURL = cleaned
         }
     }
 
@@ -50,7 +65,12 @@ final class AppSettings: ObservableObject {
     }
 
     var candidateBackendURLs: [String] {
+        syncExternalBackendConfigIfPresent()
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let syncedURL = (try? String(contentsOf: docs.appendingPathComponent(".backend_url.txt"), encoding: .utf8))
+            .map { Self.normalizeBaseURL($0) } ?? ""
         let candidates = [
+            syncedURL,
             normalizedBackendURL,
             "http://192.168.8.30:8090",
             "http://172.20.10.11:8090",
